@@ -83,13 +83,13 @@ def select_targets(rows: list[dict], records: dict[str, dict], flags: dict[str, 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path, help="体检表（默认最新非 mineru 表）")
+    parser.add_argument("--csv", type=Path, help="体检表（默认最新日期命名的体检表）")
     parser.add_argument("--cutoff", default="2026-11-03 22:22", help="已发送文件的创建时间上限")
     args = parser.parse_args()
 
-    main_csv = args.csv or latest("fulltext_integrity_*.csv", exclude="mineru")
-    # 与核对目录同口径：unparsed / no_text 以 MinerU 复核结果为准
-    rows = list(load_rows(main_csv, latest("fulltext_integrity_mineru_final_*.csv")).values())
+    main_csv = args.csv or latest("fulltext_integrity_[0-9]*.csv")
+    # 与核对目录同口径：unparsed / no_text 以 Docling 复核结果为准
+    rows = list(load_rows(main_csv, latest("fulltext_integrity_docling_*.csv")).values())
     # 已被 exclude_notice_fulltext.py 移出全文库的，不再进重下队列
     rows = [r for r in rows if (Path(PDF_DIR) / r["file"]).exists()]
     records = load_records(DB_PATH)

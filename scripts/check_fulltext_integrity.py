@@ -9,8 +9,8 @@
 data/pdfs_relevant/_quarantine/；文件消失后 --step pdf / pdf-retry 会自动重抓。
 mismatch / too_short / no_text / weak / unparsed 一律只写 CSV，交人工判断。
 
-unparsed / no_text 默认自动交 MinerU 重抽前 2 页再判一次（扫描件走 ocr、
-其余走 auto），最终 CSV 里写的是重判后的结论；--no-mineru 可跳过。
+unparsed / no_text 默认自动交 Docling 重抽前 2 页再判一次（扫描件走 ocr、
+其余走 auto），最终 CSV 里写的是重判后的结论；--no-docling 可跳过。
 """
 
 import argparse
@@ -136,7 +136,7 @@ def main() -> int:
     parser.add_argument("--no-dup-scan", action="store_true", help="跳过同内容文件扫描")
     parser.add_argument("--dir", default=str(PDF_DIR), help="体检目录（默认相关全文库）")
     parser.add_argument("--pmids", default="", help="逗号分隔，只体检这些 PMID")
-    parser.add_argument("--no-mineru", action="store_true", help="跳过 unparsed/no_text 的 MinerU 重判")
+    parser.add_argument("--no-docling", action="store_true", help="跳过 unparsed/no_text 的 Docling 重判")
     args = parser.parse_args()
 
     directory = Path(args.dir)
@@ -167,17 +167,17 @@ def main() -> int:
             if done % 500 == 0:
                 logger.info(f"进度 {done}/{len(files)}，{time.time() - start:.0f}s")
 
-    if not args.no_mineru:
+    if not args.no_docling:
         retry = [row for row in rows if row["verdict"] in ("unparsed", "no_text")]
         if retry:
             try:
-                from scripts.recheck_with_mineru import recheck
+                from scripts.recheck_with_docling import recheck
 
-                logger.info(f"{len(retry)} 篇 unparsed/no_text 交 MinerU 重抽")
+                logger.info(f"{len(retry)} 篇 unparsed/no_text 交 Docling 重抽")
                 fixed = {row["pmid"]: row for row in recheck(retry, source_dir=directory)}
                 rows = [fixed.get(row["pmid"], row) for row in rows]
             except Exception as exc:
-                logger.warning(f"MinerU 重判失败，保留原判定：{exc}")
+                logger.warning(f"Docling 重判失败，保留原判定：{exc}")
 
     # 抽样/按 PMID 的局部分析单独命名，避免被 `_latest("fulltext_integrity_*")` 当成全库基线。
     prefix = "partial_fulltext_integrity" if (args.pmids or args.limit) else "fulltext_integrity"

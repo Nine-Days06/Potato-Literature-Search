@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from downloader import fulltext_library as lib
+from scripts.recheck_with_docling import mode_of
 from utils.db import (
     CREATE_ARTICLES_SQL,
     CREATE_LLM_VALIDATION_SQL,
@@ -68,6 +69,29 @@ class TestRelevantFulltext(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.pdf_dir.iterdir()),
                          ["1.pdf", "notes.txt"])
         self.assertEqual(stats, {"removed": 2, "relevant": 3})
+
+
+class TestDoclingCommand(unittest.TestCase):
+    def test_auto_uses_default_ocr(self):
+        cmd = lib.build_docling_command(Path("in"), Path("out"), "1-2", "auto")
+        self.assertEqual(cmd[1:3], ["convert", "in"])
+        self.assertEqual(cmd[cmd.index("--page-range") + 1], "1-2")
+        self.assertNotIn("--ocr-mode", cmd)
+        self.assertNotIn("--no-ocr", cmd)
+
+    def test_ocr_forces_full_page(self):
+        cmd = lib.build_docling_command(Path("in"), Path("out"), "1-2", "ocr")
+        self.assertEqual(cmd[cmd.index("--ocr-mode") + 1], "full_page")
+
+    def test_none_disables_ocr(self):
+        cmd = lib.build_docling_command(Path("in"), Path("out"), "1-2", "none")
+        self.assertIn("--no-ocr", cmd)
+        self.assertNotIn("--ocr-mode", cmd)
+
+    def test_auto_split_by_verdict(self):
+        self.assertEqual(mode_of({"verdict": "no_text"}, "auto-split"), "ocr")
+        self.assertEqual(mode_of({"verdict": "unparsed"}, "auto-split"), "auto")
+        self.assertEqual(mode_of({"verdict": "no_text"}, "auto"), "auto")
 
 
 if __name__ == "__main__":

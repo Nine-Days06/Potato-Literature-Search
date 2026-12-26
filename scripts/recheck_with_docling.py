@@ -1,21 +1,20 @@
-"""用 MinerU 复核 pypdf 解析不了的全文（字体乱码、AES 加密、扫描件）。
+"""用 Docling 复核 pypdf 解析不了的全文（字体乱码、AES 加密、扫描件）。
 
 读最新一份 fulltext_integrity_*.csv，挑出 unparsed / no_text 的文献，
-批量交给 mineru-kit 解析前 2 页，再用同一套判据重新判定。只读，不删文件。
+批量交给 docling 解析前 2 页，再用同一套判据重新判定。只读，不删文件。
 
-    python scripts/recheck_with_mineru.py --limit 5     # 先试 5 篇
-    python scripts/recheck_with_mineru.py               # 全量 283 篇，约 15 分钟
-
-必须用 --ocr-mode ocr：auto 模式对「有文本层但只有水印」的扫描件会读文本层就停，
-实测 NEJM 那类文件会只抽到版权水印。
+    python scripts/recheck_with_docling.py --limit 5     # 先试 5 篇
+    python scripts/recheck_with_docling.py
 
 默认 --ocr-mode auto-split：unparsed 组（有文本层，只是字体/加密问题）走 auto，
-no_text 组（扫描件）走 ocr。两组分别批处理，比全量 OCR 快一半以上。
+no_text 组（扫描件）走 ocr（整页 OCR）。扫描件必须显式 ocr：auto 遇到
+「有文本层但只有水印」的 PDF 会读文本层就停（实测 NEJM）。
 """
 
 import argparse
 import csv
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 from config.settings import DB_PATH, OUTPUT_DIR, PDF_DIR, SUBDIR_FAILURE
 from downloader.fulltext_library import (
     INTEGRITY_FIELDS,
+    build_docling_command,
     judge_fulltext,
     load_records,
     logger,
@@ -45,8 +45,7 @@ def _output_dir(subdir: str) -> Path:
 
 def latest_integrity_csv() -> Path:
     files = [
-        p for p in _output_dir(SUBDIR_FAILURE).glob("fulltext_integrity_*.csv")
-        if "mineru" not in p.name
+        p for p in _output_dir(SUBDIR_FAILURE).glob("fulltext_integrity_[0-9]*.csv")
     ]
     if not files:
         raise SystemExit("未找到 fulltext_integrity_*.csv，先跑 check_fulltext_integrity.py")
@@ -54,9 +53,7 @@ def latest_integrity_csv() -> Path:
 
 
 def clean_markdown(text: str) -> str:
-    """去掉 base64 图片和 HTML 标签，否则 OCR 页的 1.9MB base64 会污染字符统计。"""
-    import re
-
+    """去掉 base64 图片和 HTML 标签，否则 OCR 页的大段 base64 会污染字符统计。"""
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
     text = re.sub(r"<[^>]+>", " ", text)
     return text
@@ -73,13 +70,10 @@ def stage_files(files: list[str], workdir: Path, source_dir: Path = Path(PDF_DIR
             shutil.copy2(src, dest)
 
 
-def run_mineru(workdir: Path, outdir: Path, pages: str, tier: str, ocr_mode: str) -> None:
+def run_docling(workdir: Path, outdir: Path, pages: str, ocr_mode: str) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
-    command = [
-        shutil.which("mineru-kit") or "mineru-kit", "parse", str(workdir),
-        "-o", str(outdir), "-p", pages, "--tier", tier, "--ocr-mode", ocr_mode,
-    ]
-    logger.info(f"MinerU: {' '.join(command)}")
+    command = build_docling_command(workdir, outdir, pages, ocr_mode)
+    logger.info(f"Docling: {' '.join(command)}")
     subprocess.run(command, check=True)
 
 
@@ -91,16 +85,16 @@ def mode_of(row: dict, requested: str) -> str:
 
 
 def recheck(rows: list[dict], source_dir: Path = Path(PDF_DIR), pages: str = "1-2",
-            tier: str = "flash", ocr_mode: str = "auto-split",
+            ocr_mode: str = "auto-split",
             keep_workdir: bool = False) -> list[dict]:
-    """对给定行重抽并重判，返回更新后的行；MinerU 未产出的行原样返回。"""
+    """对给定行重抽并重判，返回更新后的行；Docling 未产出的行原样返回。"""
     if not rows:
         return []
 
-    logger.info(f"待 MinerU 复核 {len(rows)} 篇")
+    logger.info(f"待 Docling 复核 {len(rows)} 篇")
     records = load_records(DB_PATH)
-    workdir = Path(tempfile.mkdtemp(prefix="mineru_in_"))
-    outdir = Path(tempfile.mkdtemp(prefix="mineru_out_"))
+    workdir = Path(tempfile.mkdtemp(prefix="docling_in_"))
+    outdir = Path(tempfile.mkdtemp(prefix="docling_out_"))
     started = time.time()
 
     try:
@@ -110,7 +104,7 @@ def recheck(rows: list[dict], source_dir: Path = Path(PDF_DIR), pages: str = "1-
         for mode, group in groups.items():
             logger.info(f"[{mode}] {len(group)} 篇")
             stage_files([r["file"] for r in group], workdir / mode, source_dir)
-            run_mineru(workdir / mode, outdir / mode, pages, tier, mode)
+            run_docling(workdir / mode, outdir / mode, pages, mode)
 
         result = []
         missing = 0
@@ -143,7 +137,7 @@ def recheck(rows: list[dict], source_dir: Path = Path(PDF_DIR), pages: str = "1-
     logger.info(f"  复核前: {dict(before)}")
     logger.info(f"  复核后: {dict(after)}")
     if missing:
-        logger.info(f"  MinerU 未产出 {missing} 篇（保留原判定）")
+        logger.info(f"  Docling 未产出 {missing} 篇（保留原判定）")
     return result
 
 
@@ -153,7 +147,6 @@ def main() -> int:
     parser.add_argument("--verdicts", default=",".join(DEFAULT_VERDICTS))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--pages", default="1-2")
-    parser.add_argument("--tier", default="flash")
     parser.add_argument("--ocr-mode", default="auto-split")
     parser.add_argument("--keep-workdir", action="store_true")
     args = parser.parse_args()
@@ -169,10 +162,10 @@ def main() -> int:
         return 0
 
     logger.info(f"来源 {source}")
-    result = recheck(rows, pages=args.pages, tier=args.tier,
-                     ocr_mode=args.ocr_mode, keep_workdir=args.keep_workdir)
+    result = recheck(rows, pages=args.pages, ocr_mode=args.ocr_mode,
+                     keep_workdir=args.keep_workdir)
 
-    out_csv = _output_dir(SUBDIR_FAILURE) / f"fulltext_integrity_mineru_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    out_csv = _output_dir(SUBDIR_FAILURE) / f"fulltext_integrity_docling_{datetime.now():%Y%m%d_%H%M%S}.csv"
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(out_csv, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.DictWriter(fh, fieldnames=INTEGRITY_FIELDS)

@@ -8,6 +8,7 @@ PDF_DIR 是唯一的全文库，只保存复核通过的相关文献（按 PMID 
 import logging
 import json
 import re
+import shutil
 from pathlib import Path
 
 from config.settings import DB_PATH, PDF_DIR, LOG_DIR, OUTPUT_DIR
@@ -375,13 +376,27 @@ def _result(out: dict, verdict: str, reason: str, **extra) -> dict:
     return out
 
 
+def build_docling_command(workdir: Path, outdir: Path, pages: str, ocr_mode: str) -> list[str]:
+    """auto 走默认文本层+按需 OCR，ocr 整页强制 OCR，none 关闭 OCR。"""
+    command = [
+        shutil.which("docling") or "docling", "convert", str(workdir),
+        "--to", "md", "--output", str(outdir), "--page-range", pages,
+        "--image-export-mode", "placeholder",
+    ]
+    if ocr_mode == "ocr":
+        command += ["--ocr-mode", "full_page"]
+    elif ocr_mode == "none":
+        command.append("--no-ocr")
+    return command
+
+
 def judge_fulltext(
     body: str,
     record: dict | None = None,
     pages: int = 0,
     has_scan: bool = False,
 ) -> dict:
-    """对已抽出的文本做内容/身份判定；不读磁盘，供 pypdf 和 MinerU 共用。
+    """对已抽出的文本做内容/身份判定；不读磁盘，供 pypdf 和 Docling 共用。
 
     返回 `_JUDGE_FIELDS` 各列。`pages=0` 表示页数未知（纯文本或多个页面已合并）。
     `has_scan=True` 表示页面由整页扫描图占据，此时文字层可能只剩版权水印。

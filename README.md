@@ -233,7 +233,7 @@ python scripts/incremental_update.py --validate --export   # 重跑，补上研�
 
 默认 dry-run 输出 `data/output/failures/fulltext_integrity_*.csv`。`--apply` 只隔离 `broken` / `placeholder` / `front_page` 到 `data/pdfs_relevant/_quarantine/`，文件移走后 `--step pdf` / `pdf-retry` 自动重抓。`mismatch` 只报告不删——实测仍含预印本改题、非英语原文等正常对应情况。
 
-pypdf 解析不了的（字体编码乱码、AES 加密、扫描件无文本层）再用 MinerU 复核：`python scripts/recheck_with_mineru.py`，283 篇约 22 分钟。它按原判定分组——`unparsed` 走 `--ocr-mode auto`（有文本层，只是字体/加密问题），`no_text` 走 `ocr`（真扫描件）——批量解析前 2 页后重新判定，输出 `fulltext_integrity_mineru_*.csv`。**扫描件必须用 `ocr`**：`auto` 对「有文本层但只有水印」的 PDF 会读文本层就停。
+pypdf 解析不了的（字体编码乱码、AES 加密、扫描件无文本层）再用 Docling 复核：`python scripts/recheck_with_docling.py`。它按原判定分组——`unparsed` 走 `--ocr-mode auto`（有文本层，只是字体/加密问题），`no_text` 走 `ocr`（`--ocr-mode full_page`，真扫描件）——批量解析前 2 页后重新判定，输出 `fulltext_integrity_docling_*.csv`。**扫描件必须用 `ocr`**：`auto` 对「有文本层但只有水印」的 PDF 会读文本层就停。Docling 调 CLI `docling convert`，`--device` 默认 `auto`（有 CUDA 会自动用 GPU）。
 
 `weak`（标题覆盖率 0.6–0.85）再用 LLM 独立复核：`python scripts/llm_check_fulltext.py`。输入是**数据库标题+摘要 + pypdf 全文文本**（不传 ngram/cov，避免模型为已有判断找理由），输出 `MATCH/MISMATCH/UNSURE` 与 `FULL/PARTIAL/ABSTRACT_ONLY/UNKNOWN`，写 `fulltext_llm_check_*.csv`。默认走本地网关 `group/ds4.1`（`http://127.0.0.1:3425/v1`，无需 key）。实测 334 篇 weak 中 330 篇为 MATCH，规则法的 weak 主要是老 PDF 丢词间空格造成的误报。
 
@@ -288,7 +288,7 @@ python main.py --step pdf-retry               # 仅重试之前失败的下载�
 # 全文库体检（只读；加 --apply 才隔离 broken/placeholder/front_page）
 python scripts/check_fulltext_integrity.py
 python scripts/check_fulltext_integrity.py --limit 200
-python scripts/recheck_with_mineru.py       # pypdf 解析不了的再走 MinerU OCR
+python scripts/recheck_with_docling.py       # pypdf 解析不了的再走 Docling OCR
 python scripts/export_fulltext_review.py     # 非 ok 按判定建硬链接到 data/pdf_review/
 python scripts/llm_check_fulltext.py         # weak 全送 LLM 独立复核（标题+摘要 vs pypdf 全文）
 python scripts/check_doi_metadata.py         # 逐条问 Crossref：这个 DOI 指向的是不是这篇文章

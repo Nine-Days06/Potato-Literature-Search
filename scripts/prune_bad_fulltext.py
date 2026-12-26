@@ -5,7 +5,7 @@
     python scripts/prune_bad_fulltext.py
     python scripts/prune_bad_fulltext.py --apply
 
-合并三份结果：体检 CSV、MinerU 复核 CSV（覆盖 unparsed/no_text）、
+合并三份结果：体检 CSV、Docling 复核 CSV（覆盖 unparsed/no_text）、
 所有 fulltext_llm_check_*.csv（同一 PMID 取最新一份）。weak 只有 LLM=MATCH 才留；
 non_english 保留（外语原文仍可用，只影响自动抽取）。
 """
@@ -26,7 +26,7 @@ from utils.audit import record
 
 def _latest(pattern: str) -> Path | None:
     files = sorted((Path(OUTPUT_DIR) / SUBDIR_FAILURE).glob(pattern))
-    # 按修改时间取最新：文件名排序会把 `..._mineru_final_2026...` 排到数字日期之后。
+    # 按修改时间取最新，不能靠文件名字典序（`..._docling_2026...` 会排在日期之后）。
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
 
@@ -40,12 +40,13 @@ KEEP_VERDICTS = {"ok", "non_english"}
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--integrity", type=Path)
-    parser.add_argument("--mineru", type=Path)
+    parser.add_argument("--docling", type=Path)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
-    rows = _load(args.integrity or _latest("fulltext_integrity_2*.csv"))
-    mineru = {r["pmid"]: r["verdict"] for r in _load(args.mineru or _latest("fulltext_integrity_mineru_*.csv"))}
+    rows = _load(args.integrity or _latest("fulltext_integrity_[0-9]*.csv"))
+    docling_path = args.docling or _latest("fulltext_integrity_docling_*.csv")
+    docling = {r["pmid"]: r["verdict"] for r in _load(docling_path)} if docling_path else {}
 
     llm: dict[str, str] = {}
     for path in sorted((Path(OUTPUT_DIR) / SUBDIR_FAILURE).glob("fulltext_llm_check_*.csv")):
@@ -53,10 +54,10 @@ def main() -> int:
             if r.get("identity") and r["identity"] != "ERROR":
                 llm[r["pmid"]] = r["identity"]
 
-    # 只有体检还停在 unparsed/no_text 时才吃 MinerU 结论：全库体检现在已自动重判，
-    # 过时的 mineru CSV 不能覆盖新的 mismatch 等判定。
-    verdict = {r["pmid"]: (mineru[r["pmid"]] if r["verdict"] in ("unparsed", "no_text")
-                           and r["pmid"] in mineru else r["verdict"])
+    # 只有体检还停在 unparsed/no_text 时才吃 Docling 结论：全库体检现在已自动重判，
+    # 过时的 docling CSV 不能覆盖新的 mismatch 等判定。
+    verdict = {r["pmid"]: (docling[r["pmid"]] if r["verdict"] in ("unparsed", "no_text")
+                           and r["pmid"] in docling else r["verdict"])
                for r in rows}
     keep = {p for p, v in verdict.items()
             if v in KEEP_VERDICTS or (v == "weak" and llm.get(p) == "MATCH")}

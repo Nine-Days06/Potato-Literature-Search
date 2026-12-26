@@ -3,8 +3,8 @@
     python scripts/export_fulltext_review.py          # data/pdf_review/<verdict>/
     python scripts/export_fulltext_review.py --clean  # 先清空分类目录再建
 
-默认合并最新一份体检表、MinerU 复核表和 LLM 独立复核表：`unparsed` / `no_text` 以
-MinerU 结果为准，`weak` 以 LLM `MATCH` 为准，判 ok 的从核对清单里移除。
+默认合并最新一份体检表、Docling 复核表和 LLM 独立复核表：`unparsed` / `no_text` 以
+Docling 结果为准，`weak` 以 LLM `MATCH` 为准，判 ok 的从核对清单里移除。
 扫描正文（`reason` 以 `scanned_` 开头）单独归入 `scanned_needs_ocr/`，不算待核对。
 每个分类目录内附 `_review.csv`。
 """
@@ -42,11 +42,11 @@ def latest(pattern: str, exclude: str = "") -> Path | None:
 
 
 def load_rows(
-    main_csv: Path, mineru_csv: Path | None, llm_csv: Path | None = None
+    main_csv: Path, docling_csv: Path | None, llm_csv: Path | None = None
 ) -> dict[str, dict]:
     rows = {r["pmid"]: r for r in csv.DictReader(open(main_csv, encoding="utf-8-sig"))}
-    if mineru_csv:
-        for row in csv.DictReader(open(mineru_csv, encoding="utf-8-sig")):
+    if docling_csv:
+        for row in csv.DictReader(open(docling_csv, encoding="utf-8-sig")):
             pmid = row["pmid"]
             if pmid in rows and rows[pmid]["verdict"] in MERGED_VERDICTS:
                 rows[pmid] = row
@@ -69,24 +69,24 @@ def link_or_copy(src: Path, dest: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path, help="主体检 CSV（默认最新非 mineru 表）")
-    parser.add_argument("--mineru-csv", type=Path, help="MinerU 复核表（默认最新）")
+    parser.add_argument("--csv", type=Path, help="主体检 CSV（默认最新日期命名的体检表）")
+    parser.add_argument("--docling-csv", type=Path, help="Docling 复核表（默认最新）")
     parser.add_argument("--llm-csv", type=Path, help="LLM 复核表（默认最新）")
     parser.add_argument("--dest", type=Path, default=Path(DATA_DIR) / "pdf_review")
     parser.add_argument("--clean", action="store_true")
     args = parser.parse_args()
 
-    main_csv = args.csv or latest("fulltext_integrity_*.csv", exclude="mineru")
+    main_csv = args.csv or latest("fulltext_integrity_[0-9]*.csv")
     if main_csv is None:
         raise SystemExit("未找到 fulltext_integrity_*.csv")
-    mineru_csv = args.mineru_csv or latest("fulltext_integrity_mineru_final_*.csv")
+    docling_csv = args.docling_csv or latest("fulltext_integrity_docling_*.csv")
     llm_csv = args.llm_csv or latest("fulltext_llm_check_*.csv")
 
-    rows = load_rows(main_csv, mineru_csv, llm_csv)
+    rows = load_rows(main_csv, docling_csv, llm_csv)
     todo = [r for r in rows.values() if r["verdict"] != "ok"]
     records = load_records(DB_PATH)
     logger.info(
-        f"主体检 {main_csv.name}，MinerU {mineru_csv.name if mineru_csv else '无'}，"
+        f"主体检 {main_csv.name}，Docling {docling_csv.name if docling_csv else '无'}，"
         f"LLM {llm_csv.name if llm_csv else '无'}，待核对 {len(todo)} 篇"
     )
 
