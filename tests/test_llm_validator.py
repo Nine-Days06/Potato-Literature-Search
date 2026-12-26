@@ -611,6 +611,67 @@ class TestExportRawCsv(unittest.TestCase):
         self.assertIsNone(path)
 
 
+class TestExportExternalCsv(unittest.TestCase):
+    """站点补录文献单独一份：不进 raw/filtered，导出时不含 pmid 列"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = Path(self.temp_dir) / "test.db"
+        init_db(self.db_path)
+        with get_conn(self.db_path) as conn:
+            conn.executemany(
+                "INSERT INTO articles (pmid, title, doi, pub_year, source, abstract) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("123", "PubMed paper", "10.1/a", "2024", "pubmed", "An abstract."),
+                    ("xabc123", "Site paper", "10.1/b", "2023", "potato_ai", "Another abstract."),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO llm_validation (pmid, llm_verdict, research_field) "
+                "VALUES (?, ?, ?)",
+                [("123", "RELEVANT", "遗传育种"), ("xabc123", "RELEVANT", "植物保护")],
+            )
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _run(self, fn_name):
+        import cleaner.llm_validator as mod
+        orig = mod.OUTPUT_DIR
+        mod.OUTPUT_DIR = self.temp_dir
+        try:
+            return getattr(mod, fn_name)(db_path=self.db_path)
+        finally:
+            mod.OUTPUT_DIR = orig
+
+    def test_site_rows_excluded_from_pubmed_exports(self):
+        for fn in ("_export_raw_csv", "_export_filtered_csv"):
+            path = self._run(fn)
+            with open(path, "r", encoding="utf-8-sig") as f:
+                pmids = [r["pmid"] for r in csv.DictReader(f)]
+            self.assertEqual(pmids, ["123"], fn)
+
+    def test_external_export_has_no_pmid_column(self):
+        path = self._run("_export_external_csv")
+        self.assertTrue(path.name.startswith("articles_external_"))
+        with open(path, "r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            self.assertNotIn("pmid", reader.fieldnames)
+            self.assertEqual(reader.fieldnames[-1], "research_field")
+            rows = list(reader)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "Site paper")
+        self.assertEqual(rows[0]["doi"], "10.1/b")
+
+    def test_empty_abstract_is_not_exported(self):
+        with get_conn(self.db_path) as conn:
+            conn.execute("UPDATE articles SET abstract = '' WHERE pmid IN ('123', 'xabc123')")
+        self.assertIsNone(self._run("_export_raw_csv"))
+        self.assertIsNone(self._run("_export_external_csv"))
+
+
 class TestIncrementalRawCsv(unittest.TestCase):
     """
     特征化测试（D3 重构前置）：钉住 export_incremental_raw_csv 的既有行为。

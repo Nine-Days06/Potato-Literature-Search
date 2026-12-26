@@ -1340,6 +1340,9 @@ def _query_filtered_export(db_path: Path | None = None,
             FROM articles a
             JOIN llm_validation v ON a.pmid = v.pmid
             WHERE {_REVIEW_PASS_PREDICATE}
+              AND COALESCE(a.source, 'pubmed') != 'potato_ai'
+              AND (TRIM(COALESCE(a.abstract, '')) != ''
+                   OR v.human_review = 'Y')
         """
     params: list = []
     if since_timestamp:
@@ -1410,6 +1413,9 @@ def _query_raw_by_field_export(db_path: Path | None = None,
             FROM articles a
             JOIN llm_validation v ON a.pmid = v.pmid
             WHERE {_REVIEW_PASS_PREDICATE}
+              AND COALESCE(a.source, 'pubmed') != 'potato_ai'
+              AND (TRIM(COALESCE(a.abstract, '')) != ''
+                   OR v.human_review = 'Y')
         """
     params: list = []
     if since_timestamp:
@@ -1536,6 +1542,9 @@ def _query_raw_export(db_path: Path, since_timestamp: str | None = None,
             FROM articles a
             JOIN llm_validation v ON a.pmid = v.pmid
             WHERE {_REVIEW_PASS_PREDICATE}
+              AND COALESCE(a.source, 'pubmed') != 'potato_ai'
+              AND (TRIM(COALESCE(a.abstract, '')) != ''
+                   OR v.human_review = 'Y')
         """
     params: list = []
     if since_timestamp:
@@ -1596,9 +1605,41 @@ def _count_exportable(db_path: Path = DB_PATH) -> int:
             FROM articles a
             JOIN llm_validation v ON a.pmid = v.pmid
             WHERE {_REVIEW_PASS_PREDICATE}
+              AND COALESCE(a.source, 'pubmed') != 'potato_ai'
+              AND (TRIM(COALESCE(a.abstract, '')) != ''
+                   OR v.human_review = 'Y')
         """).fetchone()[0]
 
 
+EXTERNAL_EXPORT_FIELDS = [f for f in RAW_EXPORT_FIELDS if f != "pmid"] + ["research_field"]
+
+
+def _export_external_csv(db_path: Path | None = None) -> Path | None:
+    """站点补录文献（无 PMID）单独一份：不含 pmid 列，末尾带 research_field。"""
+    target_db = db_path or DB_PATH
+    sql = f"""
+            SELECT a.title, a.abstract, a.keywords, a.mesh_terms,
+                   a.pub_year, a.pub_month, a.journal, a.journal_abbr, a.doi,
+                   a.pmc_id, a.article_types, a.authors, a.affiliation,
+                   a.language, v.research_field
+            FROM articles a
+            JOIN llm_validation v ON a.pmid = v.pmid
+            WHERE {_REVIEW_PASS_PREDICATE}
+              AND a.source = 'potato_ai'
+              AND (TRIM(COALESCE(a.abstract, '')) != ''
+                   OR v.human_review = 'Y')
+        """
+    with get_conn(target_db) as conn:
+        rows = conn.execute(sql).fetchall()
+    if not rows:
+        logger.info("没有站点补录文献")
+        return None
+    out_dir = _output_dir(SUBDIR_EXPORT_FULL)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / f"articles_external_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    _write_dict_csv(csv_path, EXTERNAL_EXPORT_FIELDS, rows)
+    logger.info(f"站点补录文献（无 PMID）: {csv_path} ({len(rows)} 篇)")
+    return csv_path
 def export_incremental_raw_csv(since_timestamp: str = None, db_path: Path = DB_PATH) -> Path | None:
     """
     增量导出：导出指定时间后新增的、复核通过的文献原始信息。

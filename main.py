@@ -101,7 +101,8 @@ def step_export():
     三份的筛选条件一致（_REVIEW_PASS_PREDICATE）。
     """
     from cleaner.llm_validator import (
-        _export_raw_csv, _export_filtered_csv, export_by_research_field,
+        _export_raw_csv, _export_filtered_csv, _export_external_csv,
+        export_by_research_field,
     )
 
     raw_path = _export_raw_csv()
@@ -111,6 +112,10 @@ def step_export():
     filtered_path = _export_filtered_csv()
     if filtered_path:
         logger.info(f"带研究方向分类的导出: {filtered_path}")
+
+    external_path = _export_external_csv()
+    if external_path:
+        logger.info(f"无 PMID 文献（站点补录）: {external_path}")
 
     field_paths = export_by_research_field()
     if field_paths:
