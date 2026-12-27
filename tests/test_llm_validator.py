@@ -1,10 +1,12 @@
 import unittest
+from unittest.mock import patch
 import json
 import csv
 import sqlite3
 import tempfile
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from cleaner.llm_validator import (
     _extract_json,
     _build_per_article_prompt,
@@ -374,6 +376,124 @@ class TestParseBatchResults(unittest.TestCase):
             success, failed = parser(path, self.db_path)
             self.assertEqual(success, 0, content)
             self.assertEqual(len(failed), 1, content)
+class TestBatchResultCompleteness(unittest.TestCase):
+    def setUp(self):
+        import cleaner.llm_validator as mod
+
+        self.mod = mod
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = Path(self.temp_dir) / "test.db"
+        init_db(self.db_path)
+        self.patches = [
+            patch.object(mod, "DB_PATH", self.db_path),
+            patch.object(mod, "OUTPUT_DIR", Path(self.temp_dir)),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in reversed(self.patches):
+            item.stop()
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _batch_line(self, pmid):
+        content = json.dumps({
+            "pmid": pmid, "verdict": "RELEVANT", "reason": "ok",
+            "research_field": "遗传育种",
+        })
+        return json.dumps({
+            "custom_id": pmid,
+            "response": {
+                "status_code": 200,
+                "body": {"choices": [{"message": {"content": content}}]},
+            },
+        })
+
+    def _client(self, output_lines):
+        class Content:
+            def __init__(self, text):
+                self.text = text
+
+            def write_to_file(self, path):
+                Path(path).write_text(self.text, encoding="utf-8")
+
+        class Files:
+            def content(self, file_id):
+                if file_id == "error":
+                    raise RuntimeError("error file unavailable")
+                return Content("\n".join(output_lines) + "\n")
+
+        return SimpleNamespace(files=Files())
+
+    def test_missing_output_and_error_file_failures_retry_db_diff(self):
+        status = SimpleNamespace(
+            output_file_id="output", error_file_id="error"
+        )
+        chk = {"batch_id": "b1", "pmid_list": ["1", "2", "3"]}
+
+        with patch.object(
+            self.mod, "_run_sync_validation_for_pmids"
+        ) as retry:
+            missing = self.mod._download_and_parse_batch(
+                self._client([self._batch_line("1")]), status, chk
+            )
+
+        retry.assert_called_once_with(["2", "3"])
+        self.assertEqual(missing, ["2", "3"])
+
+    def test_sync_fills_diff_and_returns_no_missing(self):
+        status = SimpleNamespace(output_file_id="output", error_file_id=None)
+        chk = {"batch_id": "b1", "pmid_list": ["1", "2"]}
+
+        def retry(pmids):
+            with get_conn(self.db_path) as conn:
+                conn.executemany(
+                    self.mod.INSERT_SQL,
+                    [(p, "RELEVANT", "sync", "now", "遗传育种")
+                     for p in pmids],
+                )
+
+        with patch.object(
+            self.mod, "_run_sync_validation_for_pmids", side_effect=retry
+        ) as sync:
+            missing = self.mod._download_and_parse_batch(
+                self._client([self._batch_line("1")]), status, chk
+            )
+
+        sync.assert_called_once_with(["2"])
+        self.assertEqual(missing, [])
+
+    def test_finalize_keeps_checkpoint_for_unresolved_batch(self):
+        chk = {"batch_id": "b1", "pmid_list": ["1", "2"]}
+        self.mod._save_batch_checkpoint(chk)
+
+        self.mod._finalize_batch(chk, ["2"])
+        kept = self.mod._load_batch_checkpoint()
+        self.assertEqual(kept["failed_pmids"], ["2"])
+        self.assertEqual(kept["status"], "completed_with_failures")
+
+        self.mod._finalize_batch(chk, [])
+        self.assertIsNone(self.mod._load_batch_checkpoint())
+
+    def test_timeout_retry_keeps_unresolved_checkpoint(self):
+        chk = {"batch_id": "b1", "pmid_list": ["1"], "status": "active"}
+        self.mod._save_batch_checkpoint(chk)
+        client = SimpleNamespace(
+            batches=SimpleNamespace(cancel=lambda _batch_id: None)
+        )
+
+        with patch.object(self.mod, "LLM_BATCH_TIMEOUT", 0), patch.object(
+            self.mod, "_run_sync_validation_for_pmids"
+        ) as retry:
+            unresolved = self.mod._poll_until_done(client, "b1", chk)
+            self.mod._finalize_batch(chk, unresolved)
+
+        retry.assert_called_once_with(["1"])
+        self.assertEqual(unresolved, ["1"])
+        kept = self.mod._load_batch_checkpoint()
+        self.assertEqual(kept["failed_pmids"], ["1"])
+        self.assertEqual(kept["status"], "completed_with_failures")
 
 
 class TestBuildLogRows(unittest.TestCase):
@@ -1266,7 +1386,10 @@ class TestImportHumanReviewManualRows(unittest.TestCase):
         orig_db, orig_out = mod.DB_PATH, mod.OUTPUT_DIR
         mod.DB_PATH, mod.OUTPUT_DIR = self.db_path, self.temp_dir
         try:
-            return mod.import_human_review(str(csv_path))
+            with patch.object(
+                mod, "now_iso", return_value="2026-03-01T00:00:00.000000"
+            ):
+                return mod.import_human_review(str(csv_path))
         finally:
             mod.DB_PATH, mod.OUTPUT_DIR = orig_db, orig_out
 
@@ -1351,6 +1474,47 @@ class TestImportHumanReviewManualRows(unittest.TestCase):
         with open(path, "r", encoding="utf-8-sig") as f:
             rows = list(csv.DictReader(f))
         self.assertIn("2", [r["pmid"] for r in rows])
+
+    def test_human_review_updates_incremental_timestamp(self):
+        csv_path = self._write_review_csv([self._row("1", "Y", "NOT_RELEVANT")])
+        self._import(csv_path)
+
+        with get_conn(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT validated_at FROM llm_validation WHERE pmid='1'"
+            ).fetchone()
+        self.assertEqual(row["validated_at"], "2026-03-01T00:00:00.000000")
+
+        import cleaner.llm_validator as mod
+        orig_db, orig_out = mod.DB_PATH, mod.OUTPUT_DIR
+        mod.DB_PATH, mod.OUTPUT_DIR = self.db_path, self.temp_dir
+        try:
+            path = mod.export_incremental_filtered_csv(
+                "2026-02-01T00:00:00", db_path=self.db_path
+            )
+        finally:
+            mod.DB_PATH, mod.OUTPUT_DIR = orig_db, orig_out
+        with open(path, "r", encoding="utf-8-sig") as f:
+            self.assertEqual([r["pmid"] for r in csv.DictReader(f)], ["1"])
+
+    def test_unmatched_rows_are_not_counted_as_written(self):
+        csv_path = self._write_review_csv([
+            self._row("3", "Y", "RELEVANT"),
+            self._row("missing", "N", "NOT_RELEVANT"),
+            self._row("missing-manual", "Y", "NEEDS_REVIEW"),
+        ])
+        stats = self._import(csv_path)
+
+        self.assertEqual(stats["passed"], 0)
+        self.assertEqual(stats["rejected"], 0)
+        self.assertEqual(stats["unmatched"], 3)
+        self.assertEqual(stats["manual_inserted"], 0)
+        with get_conn(self.db_path) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM llm_validation WHERE pmid IN "
+                "('3', 'missing', 'missing-manual')"
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
 
 
 if __name__ == "__main__":

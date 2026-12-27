@@ -213,7 +213,9 @@ ON CONFLICT(pmid) DO UPDATE SET
 """
 
 UPDATE_HUMAN_REVIEW_SQL = """
-UPDATE llm_validation SET human_review = ? WHERE pmid = ?
+UPDATE llm_validation SET human_review = ?, validated_at = ?
+WHERE pmid = ?
+  AND EXISTS (SELECT 1 FROM articles WHERE articles.pmid = llm_validation.pmid)
 """
 
 # 摘要为空转人工的文献没有 llm_validation 行，人工判完必须建行并直接带 human_review。
@@ -477,12 +479,15 @@ def _run_sync_validation():
                   AND a.pmid NOT IN (SELECT pmid FROM llm_validation)
                   AND a.pmid NOT IN (
                       SELECT pmid FROM filter_log
-                      WHERE stage IN ('hard_filter', 'needs_review')
+                      WHERE stage IN ('hard_filter', 'needs_review', 'query_removed')
                   )
             """).fetchall()
 
         if not rows:
             logger.info("没有待验证的文献（所有已评分文献均已验证）")
+            csv_path = _export_review_csv()
+            if csv_path:
+                logger.info(f"待复核清单: {csv_path}")
             return
 
         start_round = 1
@@ -589,7 +594,7 @@ def _run_sync_validation_for_pmids(pmid_list: list):
               AND abstract IS NOT NULL AND abstract != ''
               AND pmid NOT IN (
                   SELECT pmid FROM filter_log
-                  WHERE stage IN ('hard_filter', 'needs_review')
+                  WHERE stage IN ('hard_filter', 'needs_review', 'query_removed')
               )
         """, pmid_list).fetchall()
     if not rows:
@@ -710,6 +715,10 @@ def _query_review_pending(db_path: Path | None = None) -> list:
             FROM llm_validation v
             JOIN articles a ON a.pmid = v.pmid
             WHERE v.human_review IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM filter_log f
+                  WHERE f.pmid = v.pmid AND f.stage = 'query_removed'
+              )
             ORDER BY v.llm_verdict DESC, a.pmid
         """).fetchall()
 
@@ -985,18 +994,18 @@ def _run_zhipu_batch():
             st = batch_status.status
             if st == "completed":
                 logger.info(f"Batch 任务已完成，直接下载结果")
-                _download_and_parse_batch(client, batch_status, chk)
-                _finalize_batch(chk)
+                unresolved = _download_and_parse_batch(client, batch_status, chk)
+                _finalize_batch(chk, unresolved)
                 return
             elif st in ("in_progress", "finalizing", "validating"):
                 logger.info(f"恢复轮询 batch_id={batch_id}")
-                _poll_until_done(client, batch_id, chk)
-                _finalize_batch(chk)
+                unresolved = _poll_until_done(client, batch_id, chk)
+                _finalize_batch(chk, unresolved)
                 return
             else:
                 logger.warning(f"Batch 任务已结束（status={st}），降级为同步模式")
-                _clear_batch_checkpoint()
-                _run_sync_validation_for_pmids(chk.get("pmid_list", []))
+                unresolved = _retry_missing_batch_pmids(chk.get("pmid_list", []))
+                _finalize_batch(chk, unresolved)
                 return
         except Exception as e:
             logger.warning(f"查询 batch 状态失败: {e}，删除检查点并重新提交")
@@ -1011,12 +1020,15 @@ def _run_zhipu_batch():
               AND pmid NOT IN (SELECT pmid FROM llm_validation)
               AND pmid NOT IN (
                   SELECT pmid FROM filter_log
-                  WHERE stage IN ('hard_filter', 'needs_review')
+                  WHERE stage IN ('hard_filter', 'needs_review', 'query_removed')
               )
         """).fetchall()
 
     if not rows:
         logger.info("没有待验证文献")
+        csv_path = _export_review_csv()
+        if csv_path:
+            logger.info(f"待复核清单: {csv_path}")
         return
 
     rows_list = [dict(r) for r in rows]
@@ -1057,29 +1069,19 @@ def _run_zhipu_batch():
         _run_sync_validation_for_pmids(all_pmids)
         return
 
-    _save_batch_checkpoint({
+    chk = {
         "batch_id": batch.id,
         "input_file_id": file_obj.id,
         "pmid_list": all_pmids,
         "status": "active",
         "created_at": now_iso(),
         "updated_at": now_iso(),
-    })
+    }
+    _save_batch_checkpoint(chk)
 
     # ── 步骤 6：轮询 ──
-    _poll_until_done(client, batch.id, {
-        "batch_id": batch.id,
-        "input_file_id": file_obj.id,
-        "pmid_list": all_pmids,
-        "status": "active",
-        "created_at": now_iso(),
-        "updated_at": now_iso(),
-    })
-
-    _finalize_batch({
-        "batch_id": batch.id,
-        "pmid_list": all_pmids,
-    })
+    unresolved = _poll_until_done(client, batch.id, chk)
+    _finalize_batch(chk, unresolved)
 
 
 def _poll_until_done(client, batch_id: str, chk: dict):
@@ -1095,9 +1097,7 @@ def _poll_until_done(client, batch_id: str, chk: dict):
                 client.batches.cancel(batch_id)
             except Exception:
                 pass
-            _clear_batch_checkpoint()
-            _run_sync_validation_for_pmids(chk.get("pmid_list", []))
-            return
+            return _retry_missing_batch_pmids(chk.get("pmid_list", []))
 
         try:
             status = client.batches.retrieve(batch_id)
@@ -1128,25 +1128,29 @@ def _poll_until_done(client, batch_id: str, chk: dict):
             chk["updated_at"] = now_iso()
             _save_batch_checkpoint(chk)
 
-            _download_and_parse_batch(client, status, chk)
-            return
+            return _download_and_parse_batch(client, status, chk)
         elif st in ("failed", "expired", "cancelled"):
             sys.stdout.write("\n")
             sys.stdout.flush()
             logger.error(f"Batch 任务失败（status={st}），降级为同步模式")
-            _clear_batch_checkpoint()
-            _run_sync_validation_for_pmids(chk.get("pmid_list", []))
-            return
+            return _retry_missing_batch_pmids(chk.get("pmid_list", []))
 
         time.sleep(LLM_BATCH_POLL_INTERVAL)
 
 
-def _download_and_parse_batch(client, batch_status, chk: dict):
-    """下载 Batch 结果并解析写入 DB，处理 error_file 降级"""
-    all_pmids = chk.get("pmid_list", [])
+def _retry_missing_batch_pmids(pmid_list: list[str]) -> list[str]:
+    """同步重试后按数据库记录返回仍未完成的原始 PMID。"""
+    _run_sync_validation_for_pmids(pmid_list)
+    with get_conn(DB_PATH) as conn:
+        completed = {row[0] for row in conn.execute(
+            "SELECT pmid FROM llm_validation"
+        )}
+    return [pmid for pmid in dict.fromkeys(pmid_list) if pmid not in completed]
 
-    success_total = 0
-    error_pmids = []
+
+def _download_and_parse_batch(client, batch_status, chk: dict):
+    """下载结果并重试原始清单中未写入 DB 的 PMID，返回仍未完成的 PMID。"""
+    all_pmids = list(dict.fromkeys(chk.get("pmid_list", [])))
 
     output_id = getattr(batch_status, "output_file_id", None)
     error_id = getattr(batch_status, "error_file_id", None)
@@ -1159,13 +1163,15 @@ def _download_and_parse_batch(client, batch_status, chk: dict):
             tmp_path.parent.mkdir(parents=True, exist_ok=True)
             content.write_to_file(str(tmp_path))
 
-            success_total, error_pmids = _parse_batch_results(str(tmp_path))
-            logger.info(f"结果已写入 DB: {success_total} 篇成功, {len(error_pmids)} 篇解析失败")
+            success_total, parse_failed = _parse_batch_results(str(tmp_path))
+            logger.info(
+                f"结果已写入 DB: {success_total} 篇成功, "
+                f"{len(parse_failed)} 篇解析失败"
+            )
         except Exception as e:
-            logger.error(f"下载/解析输出文件失败: {e}")
-            _clear_batch_checkpoint()
-            _run_sync_validation_for_pmids(all_pmids)
-            return
+            logger.error(f"下载/解析输出文件失败，按差集重试: {e}")
+    else:
+        logger.warning("Batch 状态缺少 output_file_id，按差集重试")
 
     if error_id:
         logger.info("下载错误文件...")
@@ -1174,29 +1180,35 @@ def _download_and_parse_batch(client, batch_status, chk: dict):
             error_path = _output_dir(SUBDIR_CACHE) / f"batch_errors_{chk['batch_id']}.jsonl"
             error_path.parent.mkdir(parents=True, exist_ok=True)
             error_content.write_to_file(str(error_path))
-
-            with open(error_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        item = json.loads(line)
-                        error_pmids.append(item.get("custom_id", ""))
-                    except json.JSONDecodeError:
-                        pass
+            logger.info(f"错误文件已保存: {error_path}")
         except Exception as e:
-            logger.warning(f"下载错误文件失败: {e}")
+            logger.warning(f"下载错误文件失败，仍按 DB 差集重试: {e}")
 
-    # 降级：对 error 中的 PMID 执行同步验证
-    if error_pmids:
-        logger.info(f"Batch 错误 {len(error_pmids)} 篇，降级为同步模式重试")
-        _run_sync_validation_for_pmids(error_pmids)
+    with get_conn(DB_PATH) as conn:
+        completed = {row[0] for row in conn.execute(
+            "SELECT pmid FROM llm_validation"
+        )}
+    missing = [pmid for pmid in all_pmids if pmid not in completed]
+    if missing:
+        logger.info(f"Batch 缺少 {len(missing)} 篇结果，降级为同步模式重试")
+        missing = _retry_missing_batch_pmids(missing)
+    return missing
 
 
-def _finalize_batch(chk: dict):
-    """收尾：清除检查点、输出统计、导出 CSV"""
-    _clear_batch_checkpoint()
+def _finalize_batch(chk: dict, unresolved: list[str] | None = None):
+    """收尾：全部完成才清除检查点，并输出统计和待复核 CSV。"""
+    unresolved = list(unresolved or [])
+    if unresolved:
+        chk["status"] = "completed_with_failures"
+        chk["failed_pmids"] = unresolved
+        chk["updated_at"] = now_iso()
+        _save_batch_checkpoint(chk)
+        logger.warning(
+            f"Batch 仍有 {len(unresolved)} 篇未完成，保留检查点: "
+            f"{', '.join(unresolved[:10])}"
+        )
+    else:
+        _clear_batch_checkpoint()
 
     with get_conn(DB_PATH) as conn:
         verdicts = conn.execute("""
@@ -1249,8 +1261,6 @@ def import_human_review(csv_path: str | None = None):
             logger.error(f"CSV 缺少必需列: {missing}")
             return
 
-    passed = 0
-    rejected = 0
     skipped = 0
     updates = []
     manual_rows = []
@@ -1279,36 +1289,64 @@ def import_human_review(csv_path: str | None = None):
                                     now, field, review))
             else:
                 updates.append((review, pmid))
-            if review == "Y":
-                passed += 1
-            else:
-                rejected += 1
 
-    if updates:
+    passed = 0
+    rejected = 0
+    unmatched = 0
+    manual_inserted = 0
+    if updates or manual_rows:
         with get_conn(DB_PATH) as conn:
-            conn.executemany(UPDATE_HUMAN_REVIEW_SQL, updates)
-    if manual_rows:
-        with get_conn(DB_PATH) as conn:
-            conn.executemany(INSERT_MANUAL_REVIEW_SQL, manual_rows)
+            for review, pmid in updates:
+                cursor = conn.execute(
+                    UPDATE_HUMAN_REVIEW_SQL, (review, now, pmid)
+                )
+                if cursor.rowcount == 0:
+                    unmatched += 1
+                    continue
+                if review == "Y":
+                    passed += 1
+                else:
+                    rejected += 1
+            for row in manual_rows:
+                if not conn.execute(
+                    "SELECT 1 FROM articles WHERE pmid = ?", (row[0],)
+                ).fetchone():
+                    unmatched += 1
+                    continue
+                cursor = conn.execute(INSERT_MANUAL_REVIEW_SQL, row)
+                if cursor.rowcount == 0:
+                    unmatched += 1
+                    continue
+                manual_inserted += 1
+                if row[-1] == "Y":
+                    passed += 1
+                else:
+                    rejected += 1
 
-    logger.info(f"导入完成: Y {passed} 篇, N {rejected} 篇, 跳过 {skipped} 行")
-    if manual_rows:
-        logger.info(f"其中摘要为空转人工 {len(manual_rows)} 篇（新建 llm_validation 记录）")
+    logger.info(
+        f"导入完成: Y {passed} 篇, N {rejected} 篇, "
+        f"跳过 {skipped} 行, 未匹配 {unmatched} 行"
+    )
+    if manual_inserted:
+        logger.info(f"其中新建/更新人工复核记录 {manual_inserted} 篇")
 
     filtered_csv = _export_filtered_csv()
     if filtered_csv:
         logger.info(f"最终过滤结果已导出: {filtered_csv}")
 
     return {"passed": passed, "rejected": rejected, "skipped": skipped,
-            "manual_inserted": len(manual_rows)}
+            "unmatched": unmatched, "manual_inserted": manual_inserted}
 
 
 # 复核通过谓词：human_review='Y' 或（未复核且 llm_verdict='RELEVANT'）。
 # **必须保留外层括号**：增量路径会在其后追加 "AND v.validated_at > ?"，
 # 若去掉括号 SQL 会解析成 "A OR (B AND C)"，人工通过的行每次增量都会被重复导出。
 _REVIEW_PASS_PREDICATE = (
-    "(v.human_review = 'Y'\n"
-    "               OR (v.human_review IS NULL AND v.llm_verdict = 'RELEVANT'))"
+    "((v.human_review = 'Y'\n"
+    "                OR (v.human_review IS NULL AND v.llm_verdict = 'RELEVANT'))\n"
+    "               AND NOT EXISTS (\n"
+    "                   SELECT 1 FROM filter_log qr\n"
+    "                   WHERE qr.pmid = v.pmid AND qr.stage = 'query_removed'))"
 )
 
 
@@ -1404,25 +1442,9 @@ def _query_raw_by_field_export(db_path: Path | None = None,
     与 _query_raw_export 列结构一致（额外只多一个 research_field），
     保证 articles_raw_by_field_*.csv 与 articles_raw_*.csv 完全对齐。
     """
-    target_db = db_path or DB_PATH
-    sql = f"""
-            SELECT a.pmid, a.title, a.abstract, a.keywords, a.mesh_terms,
-                   a.pub_year, a.pub_month, a.journal, a.journal_abbr, a.doi,
-                   a.pmc_id, a.article_types, a.authors, a.affiliation,
-                   a.language, v.research_field
-            FROM articles a
-            JOIN llm_validation v ON a.pmid = v.pmid
-            WHERE {_REVIEW_PASS_PREDICATE}
-              AND COALESCE(a.source, 'pubmed') != 'potato_ai'
-              AND (TRIM(COALESCE(a.abstract, '')) != ''
-                   OR v.human_review = 'Y')
-        """
-    params: list = []
-    if since_timestamp:
-        sql += "\n              AND v.validated_at > ?"
-        params.append(since_timestamp)
-    with get_conn(target_db) as conn:
-        return conn.execute(sql, params).fetchall()
+    return _query_raw_export(
+        db_path or DB_PATH, since_timestamp, include_research_field=True
+    )
 
 
 def _bucket_by_field(rows, field_key: str = "research_field") -> dict:
@@ -1529,16 +1551,17 @@ RAW_EXPORT_FIELDS = [
 
 
 def _query_raw_export(db_path: Path, since_timestamp: str | None = None,
-                      *, order_by_validated_at: bool = False) -> list:
+                      *, order_by_validated_at: bool = False,
+                      include_research_field: bool = False) -> list:
     """raw 导出共用查询：列清单与复核谓词单一来源。
 
     order_by_validated_at 仅增量路径启用（全量路径保持无 ORDER BY 的现状）。
     """
+    columns = ", ".join(f"a.{field}" for field in RAW_EXPORT_FIELDS)
+    if include_research_field:
+        columns += ", v.research_field"
     sql = f"""
-            SELECT a.pmid, a.title, a.abstract, a.keywords, a.mesh_terms,
-                   a.pub_year, a.pub_month, a.journal, a.journal_abbr, a.doi,
-                   a.pmc_id, a.article_types, a.authors, a.affiliation,
-                   a.language
+            SELECT {columns}
             FROM articles a
             JOIN llm_validation v ON a.pmid = v.pmid
             WHERE {_REVIEW_PASS_PREDICATE}

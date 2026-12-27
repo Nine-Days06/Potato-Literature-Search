@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from parser.xml_parser import parse_article
@@ -53,6 +54,33 @@ class TestParseArticleIdType(unittest.TestCase):
         rec = parse_article(root, "batch_test.xml")
         self.assertEqual(rec["doi"], "")
         self.assertEqual(rec["pmc_id"], "")
+
+
+class TestRunParseFileSelection(unittest.TestCase):
+    def test_explicit_files_skip_other_batches_in_directory(self):
+        from parser.xml_parser import run_parse
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / "batch_00001.xml"
+            new = root / "batch_00002.xml"
+            old.write_text("<old/>", encoding="utf-8")
+            new.write_text("<new/>", encoding="utf-8")
+            seen = []
+
+            def fake_parse(path, db_path, conn=None):
+                seen.append(Path(path))
+                return 1, 0
+
+            with patch("parser.xml_parser.parse_xml_file",
+                       side_effect=fake_parse):
+                run_parse(
+                    xml_dir=root,
+                    db_path=root / "test.db",
+                    xml_files=[new],
+                )
+
+        self.assertEqual(seen, [new])
 
 
 if __name__ == "__main__":

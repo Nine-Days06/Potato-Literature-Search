@@ -23,6 +23,12 @@ from utils.logger import get_logger
 logger = get_logger("incremental_downloader", log_dir=LOG_DIR)
 
 
+class _IncrementalDownloadResult(list):
+    def __init__(self, files: list[Path], removed_pmids: set[str]):
+        super().__init__(files)
+        self.removed_pmids = set(removed_pmids)
+
+
 def _load_old_pmid_list(pmid_file: Path) -> tuple[set[str], Optional[str]]:
     """读取旧 PMID 列表和查询词"""
     if not pmid_file.exists():
@@ -47,8 +53,14 @@ def _save_pmid_list(pmid_file: Path, pmids: List[str], query: str):
         "total": len(pmids),
         "pmids": sorted(pmids)
     }
-    with open(pmid_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    tmp_file = pmid_file.with_name(pmid_file.name + ".tmp")
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        tmp_file.replace(pmid_file)
+    finally:
+        if tmp_file.exists():
+            tmp_file.unlink()
     logger.info(f"PMID 列表已更新: {pmid_file} (共 {len(pmids)} 篇)")
 
 
@@ -73,7 +85,7 @@ def run_incremental_download(
 ) -> List[Path]:
     """
     执行增量下载
-    
+
     Args:
         new_query: 新搜索词，None 则使用配置文件默认值
         new_year_min: 新最小年份，None 则使用配置文件默认值
@@ -115,21 +127,31 @@ def run_incremental_download(
     
     if not added_pmids:
         logger.info("无新增 PMID，跳过 XML 下载")
-        # 仍然更新查询词记录（便于追踪）
-        merged_pmids = sorted(new_pmids_set)
+        # 保留历史累计 PMID，下一次仍能识别本次未同步的 removed 集合
+        merged_pmids = sorted(old_pmids | new_pmids_set)
         _save_pmid_list(pmid_file, merged_pmids, query)
-        return []
+        return _IncrementalDownloadResult([], removed_pmids)
     
     # 5. 仅下载新增 PMID 的 XML（把 query 写进 pmid_list.json，保证来源可追溯）
     logger.info(f"开始下载 {len(added_pmids)} 篇新文献的 XML...")
-    xml_files = download_xml_batches(list(added_pmids), query=query)
-    
-    # 6. 合并保存 PMID 列表（全量覆盖，包含旧+新）
-    merged_pmids = sorted(old_pmids | new_pmids_set)
+    failed_pmids: list[str] = []
+    xml_files = download_xml_batches(
+        sorted(added_pmids),
+        out_dir=pmid_file.parent,
+        query=query,
+        failed_pmids=failed_pmids,
+    )
+
+    # 6. 只把已完整落盘的 PMID 合并进累计清单；失败批次留待下次重试
+    succeeded_pmids = added_pmids - set(failed_pmids)
+    merged_pmids = sorted(old_pmids | succeeded_pmids)
     _save_pmid_list(pmid_file, merged_pmids, query)
     
-    logger.info(f"增量下载完成，新增 {len(xml_files)} 个批次文件")
-    return xml_files
+    logger.info(
+        f"增量下载完成，新增 {len(xml_files)} 个批次文件，"
+        f"失败待重试 {len(failed_pmids)} 篇"
+    )
+    return _IncrementalDownloadResult(xml_files, removed_pmids)
 
 
 def get_removed_pmids(

@@ -13,6 +13,7 @@ import time
 import json
 import threading
 import requests
+from lxml import etree
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -284,6 +285,39 @@ def fetch_pmid_list(query: str = PUBMED_QUERY,
 
 # ── Step 3：efetch 批量下载 XML ───────────────────────────────
 
+def _xml_pmids(content: bytes) -> set[str] | None:
+    """校验 PubmedArticleSet 根节点并返回其中真正的 PubMed PMID。"""
+    try:
+        root = etree.fromstring(content)
+    except (etree.XMLSyntaxError, ValueError):
+        return None
+    if etree.QName(root).localname != "PubmedArticleSet":
+        return None
+    values = root.xpath(
+        ".//PubmedArticle/MedlineCitation/PMID/text()"
+        " | .//PubmedBookArticle/BookDocument/PMID/text()"
+    )
+    return {str(value).strip() for value in values if str(value).strip()}
+
+
+def _read_batch_pmids(path: Path) -> set[str] | None:
+    try:
+        return _xml_pmids(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def _download_single_batch(
     batch_idx: int,
     chunk: list[str],
@@ -301,8 +335,10 @@ def _download_single_batch(
     batch_file = out_dir / f"batch_{batch_idx:05d}.xml"
 
     if batch_file.exists() and batch_file.stat().st_size > 0:
-        logger.info(f"  [批次 {seq+1}/{total_batches}] 已存在，跳过")
-        return batch_file
+        found = _read_batch_pmids(batch_file)
+        if found is not None and set(chunk) <= found:
+            logger.info(f"  [批次 {seq+1}/{total_batches}] 已存在且完整，跳过")
+            return batch_file
 
     params = {
         **_base_params(),
@@ -313,10 +349,17 @@ def _download_single_batch(
     }
 
     _rate_limiter.wait()
+    tmp_file = batch_file.with_name(batch_file.name + ".tmp")
     try:
         r = _get(f"{EUTILS_BASE}/efetch.fcgi", params)
-        with open(batch_file, "wb") as f:
-            f.write(r.content)
+        found = _xml_pmids(r.content)
+        missing = set(chunk) - (found or set())
+        if found is None:
+            raise ValueError("响应不是有效的 PubmedArticleSet XML")
+        if missing:
+            raise ValueError(f"返回 XML 缺少 PMID: {','.join(sorted(missing))}")
+        tmp_file.write_bytes(r.content)
+        tmp_file.replace(batch_file)
         logger.info(
             f"  [批次 {seq+1}/{total_batches}] "
             f"下载 {len(chunk)} 篇 → {batch_file.name} "
@@ -326,6 +369,9 @@ def _download_single_batch(
     except Exception as e:
         logger.error(f"  [批次 {seq+1}] 下载失败: {e}")
         return None
+    finally:
+        if tmp_file.exists():
+            tmp_file.unlink()
 
 
 def _archive_stale_batches(out_dir: Path, current_query: str) -> None:
@@ -381,6 +427,7 @@ def download_xml_batches(
     out_dir: Path = RAW_XML_DIR,
     batch_size: int = EFETCH_BATCH_SIZE,
     query: str | None = None,
+    failed_pmids: list[str] | None = None,
 ) -> list[Path]:
     """
     将 PMID 列表分批，通过 efetch 并发下载 PubmedArticleSet XML。
@@ -390,6 +437,9 @@ def download_xml_batches(
     query 只用于写入 pmid_list.json 的来源记录；省略则记 PUBMED_QUERY。
     自定义 --query 时必须传入，否则记录的来源与实际检索不符，
     后续增量对比会误判「移除/新增」。
+
+    pmids 列表中只有已恢复完整批次或本次下载完整的 PMID 才写入 pmid_list.json；
+    failed_pmids 可传入列表以取回未完成的 PMID，供增量调用方保留待重试项。
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -397,25 +447,33 @@ def download_xml_batches(
 
     _archive_stale_batches(out_dir, resolved_query)
 
-    # 保存 PMID 列表备用（便于后续复查）
-    pmid_list_path = out_dir / "pmid_list.json"
-    with open(pmid_list_path, "w") as f:
-        json.dump({"query": resolved_query, "total": len(pmids),
-                   "pmids": pmids}, f)
-    logger.info(f"PMID 列表已保存至 {pmid_list_path}")
+    requested = list(dict.fromkeys(pmids))
+    requested_set = set(requested)
+    covered: set[str] = set()
+    reused: list[Path] = []
+    for path in sorted(out_dir.glob("batch_*.xml")):
+        found = _read_batch_pmids(path)
+        if not found:
+            continue
+        overlap = requested_set & found
+        if overlap:
+            reused.append(path)
+            covered.update(overlap)
 
-    total_batches = (len(pmids) + batch_size - 1) // batch_size
+    remaining = [pmid for pmid in requested if pmid not in covered]
+    total_batches = (len(remaining) + batch_size - 1) // batch_size
     max_workers = 3 if not NCBI_API_KEY else 8
     first_index = _next_batch_index(out_dir)
     if first_index:
         logger.info(f"续写批次文件，从 batch_{first_index:05d}.xml 开始编号")
 
     chunks = [
-        pmids[i * batch_size : (i + 1) * batch_size]
+        remaining[i * batch_size : (i + 1) * batch_size]
         for i in range(total_batches)
     ]
 
-    xml_files = []
+    xml_files: list[Path] = []
+    failed: list[str] = []
     futures = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         for offset, chunk in enumerate(chunks):
@@ -426,13 +484,34 @@ def download_xml_batches(
             futures[future] = offset
 
         for future in as_completed(futures):
-            result = future.result()
+            chunk = chunks[futures[future]]
+            try:
+                result = future.result()
+            except Exception as e:
+                logger.error(f"  [批次 {futures[future]+1}] 异常: {e}")
+                result = None
             if result is not None:
                 xml_files.append(result)
+                covered.update(chunk)
+            else:
+                failed.extend(chunk)
 
-    xml_files.sort()
-    logger.info(f"下载完成，共 {len(xml_files)} 个批次文件")
-    return xml_files
+    successful = [pmid for pmid in requested if pmid in covered]
+    pmid_list_path = out_dir / "pmid_list.json"
+    _write_json_atomic(
+        pmid_list_path,
+        {"query": resolved_query, "total": len(successful), "pmids": successful},
+    )
+    logger.info(f"PMID 列表已保存至 {pmid_list_path}（成功 {len(successful)} 篇）")
+    if failed_pmids is not None:
+        failed_pmids[:] = failed
+
+    result_files = sorted(set(reused + xml_files))
+    logger.info(
+        f"下载完成：返回 {len(result_files)} 个批次文件，"
+        f"待重试 {len(failed)} 篇"
+    )
+    return result_files
 
 
 # ── 公开入口 ──────────────────────────────────────────────────

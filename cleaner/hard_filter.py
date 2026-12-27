@@ -100,9 +100,13 @@ def find_duplicate_titles(db_path: Path = DB_PATH, conn: sqlite3.Connection = No
     保留最小 PMID（最早收录），其余标记为重复。
     """
     query = """
-    SELECT pmid, LOWER(TRIM(title)) AS norm_title, journal, pub_year
-    FROM articles
-    WHERE title IS NOT NULL AND title != ''
+    SELECT a.pmid, LOWER(TRIM(a.title)) AS norm_title, a.journal, a.pub_year
+    FROM articles a
+    WHERE a.title IS NOT NULL AND a.title != ''
+      AND NOT EXISTS (
+          SELECT 1 FROM filter_log f
+          WHERE f.pmid = a.pmid AND f.stage = 'query_removed'
+      )
     """
     duplicates: set[str] = set()
     seen: dict[tuple, str] = {}     # (norm_title, journal, year) → first_pmid
@@ -113,6 +117,14 @@ def find_duplicate_titles(db_path: Path = DB_PATH, conn: sqlite3.Connection = No
         with get_conn(db_path) as c:
             rows = c.execute(query).fetchall()
 
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            (0, int(row["pmid"]), str(row["pmid"]))
+            if str(row["pmid"]).isdigit()
+            else (1, 0, str(row["pmid"]))
+        ),
+    )
     for row in rows:
         key = (row["norm_title"], row["journal"] or "", row["pub_year"])
         if key in seen:
@@ -212,6 +224,11 @@ def run_hard_filter(db_path: Path = DB_PATH) -> dict:
 
         acc = _FilterAccumulator()
         seen_pmids: set[str] = set()
+        removed_pmids = {
+            row["pmid"] for row in conn.execute(
+                "SELECT pmid FROM filter_log WHERE stage = 'query_removed'"
+            ).fetchall()
+        }
 
         # 清理旧的过滤/通过/转审标记（仅限硬过滤阶段，query_removed 等其他标记保留）
         conn.execute(
@@ -233,6 +250,8 @@ def run_hard_filter(db_path: Path = DB_PATH) -> dict:
                 break
 
             for row in rows:
+                if row["pmid"] in removed_pmids:
+                    continue
                 seen_pmids.add(row["pmid"])
                 _evaluate_row(row, dup_pmids, acc, now)
 
@@ -252,7 +271,7 @@ def run_hard_filter(db_path: Path = DB_PATH) -> dict:
         ]
         conn.executemany(INSERT_PASS_SQL, pass_rows)
 
-    passed = total - len(acc.filtered_pmids) - len(acc.review_pmids)
+    passed = len(pass_rows)
     logger.info(
         f"硬过滤完成：保留 {passed} 篇，过滤 {len(acc.filtered_pmids)} 篇，"
         f"转人工审核 {len(acc.review_pmids)} 篇"

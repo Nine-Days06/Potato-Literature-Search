@@ -186,7 +186,11 @@ def main():
         logger.info("仅导出模式，跳过解析阶段")
     else:
         logger.info("开始解析 XML...")
-        run_parse(xml_dir=RAW_XML_DIR, db_path=DB_PATH)
+        run_parse(
+            xml_dir=RAW_XML_DIR,
+            db_path=DB_PATH,
+            xml_files=None if args.skip_download else new_xml_files,
+        )
         logger.info("解析完成")
 
     # 3. 增量硬过滤（默认步骤 3）
@@ -202,11 +206,13 @@ def main():
     # 4. 可选：标记被查询词排除的旧 PMID
     if args.mark_removed:
         logger.info("检测因查询词变化不再匹配的旧 PMID...")
-        removed = get_removed_pmids(
-            new_query=args.query,
-            new_year_min=args.year_min,
-            new_year_max=args.year_max
-        )
+        removed = getattr(new_xml_files, "removed_pmids", None)
+        if removed is None:
+            removed = get_removed_pmids(
+                new_query=args.query,
+                new_year_min=args.year_min,
+                new_year_max=args.year_max
+            )
         if removed:
             mark_removed_pmids(DB_PATH, removed)
             logger.info(f"已标记 {len(removed)} 篇旧 PMID 为 query_removed")
@@ -231,22 +237,25 @@ def main():
             logger.info("开始增量导出（本次运行新增）...")
             since = start_time
         path = export_incremental_raw_csv(since)
+        exported = bool(path)
         if path:
             logger.info(f"增量导出完成: {path}")
         else:
             logger.info("增量导出: 无新增数据")
 
         filtered_path = export_incremental_filtered_csv(since)
+        exported = exported or bool(filtered_path)
         if filtered_path:
             logger.info(f"增量导出（含研究方向）完成: {filtered_path}")
 
         field_paths = export_by_research_field(since_timestamp=since)
+        exported = exported or bool(field_paths)
         if field_paths:
             logger.info(f"按研究方向拆分导出: {len(field_paths)} 个文件")
 
-    # 按全量相关集清理：增量只更新 CSV，翻转删除必须看全库
-    from downloader.fulltext_library import prune_relevant_fulltext
-    prune_relevant_fulltext()
+        if exported:
+            from downloader.fulltext_library import prune_relevant_fulltext
+            prune_relevant_fulltext()
 
     logger.info("=" * 60)
     logger.info("✅ 增量更新流水线完成")

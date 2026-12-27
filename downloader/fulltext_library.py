@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 
 from config.settings import DB_PATH, PDF_DIR, LOG_DIR, OUTPUT_DIR
+from utils.audit import record
 from utils.db import get_conn
 from utils.logger import get_logger
 
@@ -151,20 +152,33 @@ def load_records(db_path: Path | None = None) -> dict[str, dict]:
 
 
 def prune_relevant_fulltext(db_path: Path | None = None) -> dict:
-    """删除相关全文库中已翻转为不相关的副本。"""
+    """隔离相关全文库中已翻转为不相关的副本。"""
     relevant = relevant_pmids(db_path)
     dest_dir = Path(PDF_DIR)
     dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if not relevant:
+        logger.warning("相关 PMID 集合为空，跳过全文库清理以保护现有文件。")
+        return {"removed": 0, "relevant": 0}
 
     removed = 0
     for path in dest_dir.iterdir():
         match = _PMID_FILE_RE.match(path.name)
         if match and match.group(1) not in relevant:
-            path.unlink()
+            quarantine = dest_dir / "_quarantine"
+            quarantine.mkdir(parents=True, exist_ok=True)
+            target = quarantine / path.name
+            suffix = 1
+            while target.exists():
+                target = quarantine / f"{path.stem}_{suffix}{path.suffix}"
+                suffix += 1
+            record("quarantine", match.group(1), path,
+                   reason="not_relevant", source="prune_fulltext")
+            shutil.move(str(path), str(target))
             removed += 1
 
     logger.info(
-        f"相关全文库清理完成：相关 {len(relevant)} 篇，删除翻转副本 {removed} 篇。"
+        f"相关全文库清理完成：相关 {len(relevant)} 篇，隔离翻转副本 {removed} 篇。"
     )
     return {"removed": removed, "relevant": len(relevant)}
 

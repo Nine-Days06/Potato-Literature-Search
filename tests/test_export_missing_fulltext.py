@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from downloader import fulltext_library
 from scripts import export_missing_fulltext as export
-from utils.db import CREATE_LLM_VALIDATION_SQL
+from utils.db import CREATE_FILTER_LOG_SQL, CREATE_LLM_VALIDATION_SQL
 
 
 class TestMissingFulltextExport(unittest.TestCase):
@@ -26,6 +26,7 @@ class TestMissingFulltextExport(unittest.TestCase):
             conn.execute("CREATE TABLE articles (pmid TEXT PRIMARY KEY, doi TEXT, "
                          "title TEXT, authors TEXT, pub_year INTEGER, journal TEXT, pmc_id TEXT, "
                          "source TEXT)")
+            conn.execute(CREATE_FILTER_LOG_SQL)
             conn.execute(CREATE_LLM_VALIDATION_SQL)
             conn.executemany("INSERT INTO articles (pmid, doi, title, authors, pub_year, "
                              "journal, pmc_id) VALUES (?, ?, ?, ?, ?, ?, ?)", [

@@ -268,8 +268,19 @@ class TestPmidListProvenance(unittest.TestCase):
         from downloader.pubmed_downloader import download_xml_batches
 
         with tempfile.TemporaryDirectory() as tmp:
+            def fake_download(idx, chunk, out_dir, batch_size, total, seq=None):
+                path = Path(out_dir) / f"batch_{idx:05d}.xml"
+                articles = "".join(
+                    f"<PubmedArticle><MedlineCitation><PMID>{pmid}</PMID>"
+                    "</MedlineCitation></PubmedArticle>"
+                    for pmid in chunk
+                )
+                path.write_text(f"<PubmedArticleSet>{articles}</PubmedArticleSet>",
+                                encoding="utf-8")
+                return path
+
             with patch("downloader.pubmed_downloader._download_single_batch",
-                       return_value=None):
+                       side_effect=fake_download):
                 download_xml_batches(["1", "2"], out_dir=Path(tmp), **kwargs)
             with open(Path(tmp) / "pmid_list.json", encoding="utf-8") as f:
                 return json.load(f)
@@ -282,6 +293,26 @@ class TestPmidListProvenance(unittest.TestCase):
     def test_omitted_query_falls_back_to_settings(self):
         from config.settings import PUBMED_QUERY
         self.assertEqual(self._run()["query"], PUBMED_QUERY)
+
+    def test_failed_batch_is_not_committed_to_pmid_list(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from downloader.pubmed_downloader import download_xml_batches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            failed = []
+            with patch("downloader.pubmed_downloader._download_single_batch",
+                       return_value=None):
+                files = download_xml_batches(
+                    ["1", "2"], out_dir=Path(tmp), batch_size=1,
+                    failed_pmids=failed,
+                )
+            data = json.loads((Path(tmp) / "pmid_list.json").read_text(encoding="utf-8"))
+        self.assertEqual(files, [])
+        self.assertEqual(data["pmids"], [])
+        self.assertEqual(sorted(failed), ["1", "2"])
 
 
 class TestStaleBatchArchiving(unittest.TestCase):
@@ -383,6 +414,58 @@ class TestBatchIndexContinuation(unittest.TestCase):
             # 旧文件未被覆盖
             self.assertEqual((root / "batch_00000.xml").read_text(encoding="utf-8"),
                              "<old/>")
+
+    def test_resume_reuses_complete_batch_by_actual_pmids(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from downloader.pubmed_downloader import download_xml_batches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml = (
+                "<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+                "<PMID>1</PMID></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+            )
+            existing = root / "batch_00000.xml"
+            existing.write_text(xml, encoding="utf-8")
+            with patch("downloader.pubmed_downloader._download_single_batch") as download:
+                files = download_xml_batches(["1"], out_dir=root)
+            self.assertEqual(files, [existing])
+            download.assert_not_called()
+
+
+class TestBatchIntegrity(unittest.TestCase):
+    @patch("downloader.pubmed_downloader._rate_limiter")
+    @patch("downloader.pubmed_downloader._get")
+    def test_missing_pmid_is_not_committed(self, mock_get, _mock_limiter):
+        import tempfile
+        from pathlib import Path
+        from downloader.pubmed_downloader import _download_single_batch
+
+        mock_get.return_value.content = (
+            b"<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+            b"<PMID>1</PMID></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _download_single_batch(0, ["1", "2"], Path(tmp), 2, 1)
+            files = list(Path(tmp).glob("batch_*.xml"))
+        self.assertIsNone(result)
+        self.assertEqual(files, [])
+
+    @patch("downloader.pubmed_downloader._rate_limiter")
+    @patch("downloader.pubmed_downloader._get")
+    def test_bad_root_is_not_committed(self, mock_get, _mock_limiter):
+        import tempfile
+        from pathlib import Path
+        from downloader.pubmed_downloader import _download_single_batch
+
+        mock_get.return_value.content = b"<eFetchResult><ERROR>bad</ERROR></eFetchResult>"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _download_single_batch(0, ["1"], Path(tmp), 1, 1)
+            files = list(Path(tmp).glob("batch_*.xml"))
+        self.assertIsNone(result)
+        self.assertEqual(files, [])
 
 
 if __name__ == "__main__":

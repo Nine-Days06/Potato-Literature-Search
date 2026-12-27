@@ -42,6 +42,10 @@ def main() -> int:
                 SELECT pmid FROM llm_validation
                 WHERE validated_at >= ?
                   AND (human_review = 'Y' OR (human_review IS NULL AND llm_verdict = 'RELEVANT'))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM filter_log f
+                      WHERE f.pmid = llm_validation.pmid AND f.stage = 'query_removed'
+                  )
                 """,
                 (since,),
             ).fetchall()

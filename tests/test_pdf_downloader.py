@@ -19,7 +19,11 @@ from downloader.pdf_downloader import (
     download_oa_pdf,
     export_oa_links_csv,
 )
-from utils.db import CREATE_ARTICLES_SQL, CREATE_LLM_VALIDATION_SQL
+from utils.db import (
+    CREATE_ARTICLES_SQL,
+    CREATE_FILTER_LOG_SQL,
+    CREATE_LLM_VALIDATION_SQL,
+)
 
 
 class TestPdfDownloaderUrlNormalize(unittest.TestCase):
@@ -1056,6 +1060,7 @@ class TestNetworkFailedRespectsExistingFiles(unittest.TestCase):
         db = td / "test.db"
         conn = sqlite3.connect(db)
         conn.execute(CREATE_ARTICLES_SQL)
+        conn.execute(CREATE_FILTER_LOG_SQL)
         conn.execute(CREATE_LLM_VALIDATION_SQL)
         for pmid, pmc_id in entries:
             conn.execute("INSERT INTO articles (pmid, pmc_id) VALUES (?, ?)", (pmid, pmc_id))
@@ -1157,6 +1162,7 @@ class TestRunPdfWriteCheckpoint(unittest.TestCase):
         db = td / "test.db"
         conn = sqlite3.connect(db)
         conn.execute(CREATE_ARTICLES_SQL)
+        conn.execute(CREATE_FILTER_LOG_SQL)
         conn.execute(CREATE_LLM_VALIDATION_SQL)
         conn.execute(
             "INSERT INTO articles (pmid, pmc_id) VALUES (?, ?)", (pmid, pmc_id)
@@ -1277,6 +1283,90 @@ class TestRunPdfWriteCheckpoint(unittest.TestCase):
                     checkpoint_exists = _pdf_checkpoint_path().exists()
 
         self.assertTrue(checkpoint_exists)
+
+    @patch("downloader.pdf_downloader.fetch_oa_links")
+    @patch("downloader.pdf_downloader.download_oa_pdf")
+    @patch("downloader.pdf_downloader.load_cached_oa_links")
+    @patch("downloader.pdf_downloader.export_oa_links_csv")
+    def test_limited_run_merges_failure_with_outside_checkpoint(
+        self, mock_export_csv, mock_cached, mock_dl, mock_fetch,
+    ):
+        mock_fetch.return_value = ({"PMC1": {"pdf": "https://a/1.pdf"}}, [])
+        mock_dl.return_value = False
+        mock_export_csv.return_value = Path("links.csv")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db = self._make_db_with_pmc(td_path)
+            with patch("downloader.pdf_downloader.PDF_DIR", td_path), \
+                 patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
+                from downloader.pdf_downloader import (
+                    run_pdf_download, _load_pdf_checkpoint, _save_pdf_checkpoint,
+                )
+                _save_pdf_checkpoint([
+                    {"pmid": "9999", "pmc_id": "PMC9", "links": {}},
+                    {"pmid": "1111", "pmc_id": "PMC1", "links": {"pdf": "old"}},
+                ])
+                run_pdf_download(db_path=db, pmids={"1111"})
+                checkpoint = _load_pdf_checkpoint()
+
+        by_pmid = {item["pmid"]: item for item in checkpoint}
+        self.assertEqual(set(by_pmid), {"9999", "1111"})
+        self.assertEqual(by_pmid["9999"]["links"], {})
+        self.assertEqual(by_pmid["1111"]["links"], {"pdf": "https://a/1.pdf"})
+
+    @patch("downloader.pdf_downloader.fetch_oa_links")
+    @patch("downloader.pdf_downloader.download_oa_pdf")
+    @patch("downloader.pdf_downloader.load_cached_oa_links")
+    @patch("downloader.pdf_downloader.export_oa_links_csv")
+    def test_limited_run_removes_only_successful_pmid(
+        self, mock_export_csv, mock_cached, mock_dl, mock_fetch,
+    ):
+        mock_fetch.return_value = ({"PMC1": {"pdf": "https://a/1.pdf"}}, [])
+        mock_dl.return_value = True
+        mock_export_csv.return_value = Path("links.csv")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db = self._make_db_with_pmc(td_path)
+            with patch("downloader.pdf_downloader.PDF_DIR", td_path), \
+                 patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
+                from downloader.pdf_downloader import (
+                    run_pdf_download, _load_pdf_checkpoint, _save_pdf_checkpoint,
+                )
+                _save_pdf_checkpoint([
+                    {"pmid": "9999", "pmc_id": "PMC9", "links": {}},
+                    {"pmid": "1111", "pmc_id": "PMC1", "links": {}},
+                ])
+                run_pdf_download(db_path=db, pmids={"1111"})
+                checkpoint = _load_pdf_checkpoint()
+
+        self.assertEqual([item["pmid"] for item in checkpoint], ["9999"])
+
+    @patch("downloader.pdf_downloader.fetch_oa_links")
+    @patch("downloader.pdf_downloader.download_oa_pdf")
+    @patch("downloader.pdf_downloader.load_cached_oa_links")
+    @patch("downloader.pdf_downloader.export_oa_links_csv")
+    def test_limited_retry_success_removes_checkpoint_entry(
+        self, mock_export_csv, mock_cached, mock_dl, mock_fetch,
+    ):
+        mock_fetch.return_value = ({"PMC1": {"pdf": "https://a/1.pdf"}}, [])
+        mock_dl.side_effect = [False, True]
+        mock_export_csv.return_value = Path("links.csv")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db = self._make_db_with_pmc(td_path)
+            with patch("downloader.pdf_downloader.PDF_DIR", td_path), \
+                 patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
+                from downloader.pdf_downloader import (
+                    run_pdf_download, _load_pdf_checkpoint, _save_pdf_checkpoint,
+                )
+                _save_pdf_checkpoint([
+                    {"pmid": "9999", "pmc_id": "PMC9", "links": {}},
+                    {"pmid": "1111", "pmc_id": "PMC1", "links": {"pdf": "old"}},
+                ])
+                run_pdf_download(db_path=db, pmids={"1111"})
+                checkpoint = _load_pdf_checkpoint()
+
+        self.assertEqual([item["pmid"] for item in checkpoint], ["9999"])
 
 
 class TestListS3Versions(unittest.TestCase):

@@ -264,9 +264,10 @@ def parse_xml_file(xml_path: Path, db_path: Path = DB_PATH, conn: sqlite3.Connec
 
 # ── 公开入口 ──────────────────────────────────────────────────
 
-def run_parse(xml_dir: Path = None, db_path: Path = DB_PATH) -> None:
+def run_parse(xml_dir: Path = None, db_path: Path = DB_PATH,
+              xml_files: list[Path] | None = None) -> None:
     """
-    遍历 xml_dir 下所有 batch_*.xml，全部解析写入 SQLite。
+    解析 xml_dir 下所有 batch_*.xml，或调用方指定的 xml_files，写入 SQLite。
     """
     xml_dir  = Path(xml_dir or RAW_XML_DIR)
     db_path  = Path(db_path)
@@ -279,7 +280,10 @@ def run_parse(xml_dir: Path = None, db_path: Path = DB_PATH) -> None:
 
     init_db(db_path)
 
-    xml_files = sorted(xml_dir.glob("batch_*.xml"))
+    if xml_files is None:
+        xml_files = sorted(xml_dir.glob("batch_*.xml"))
+    else:
+        xml_files = sorted(Path(path) for path in xml_files)
     if not xml_files:
         logger.warning(f"未在 {xml_dir} 中找到 batch_*.xml 文件")
         return

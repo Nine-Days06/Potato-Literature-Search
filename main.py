@@ -122,9 +122,10 @@ def step_export():
         logger.info(f"按研究方向拆分导出: {len(field_paths)} 个文件"
                     f"（每个方向目录内含 LLM 版 + raw 版）")
 
-    # 删除判定翻转后残留在相关全文库的副本
-    from downloader.fulltext_library import prune_relevant_fulltext
-    prune_relevant_fulltext(db_path=DB_PATH)
+    # 只有产出 PubMed 导出时，才说明复核集合足够完整，可以清理翻转副本
+    if raw_path or filtered_path or field_paths:
+        from downloader.fulltext_library import prune_relevant_fulltext
+        prune_relevant_fulltext(db_path=DB_PATH)
 
 
 def main():

@@ -4,6 +4,7 @@ import csv
 import hashlib
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
@@ -21,10 +22,6 @@ import csv, hashlib, shutil, sys
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
-root = Path(args[0] if args else ".")
-dry = "--dry-run" in sys.argv
-rows = list(csv.DictReader(open(here / "manifest.csv", encoding="utf-8-sig")))
 
 def md5(path):
     h = hashlib.md5()
@@ -33,60 +30,91 @@ def md5(path):
             h.update(chunk)
     return h.hexdigest()
 
-done = 0
-def targets(pmid, filename):
+def targets(root, pmid, filename):
     path = root / filename
     if path.exists():
         return [path]
     return [p for p in sorted(root.glob(pmid + ".*")) if p.suffix in (".pdf", ".txt", ".xml")]
 
-for row in rows:
-    if row["action"] == "delete":
-        old = targets(row["pmid"], row["filename"])
-        if not old:
-            print(f"已不存在 {row['filename']}")
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    root = Path(args[0] if args else ".")
+    dry = "--dry-run" in sys.argv
+    rows = list(csv.DictReader(open(here / "manifest.csv", encoding="utf-8-sig")))
+    errors = []
+    for row in rows:
+        if row["action"] != "replace":
+            continue
+        new = here / "replace" / row["filename"]
+        if not new.is_file():
+            errors.append(f"缺新文件 {row['filename']}")
+        elif md5(new) != row["md5"]:
+            errors.append(f"新文件校验失败 {row['filename']}")
+    if errors:
+        for error in errors:
+            print(error)
+        return 1
+
+    done = 0
+    for row in rows:
+        if row["action"] == "delete":
+            old = targets(root, row["pmid"], row["filename"])
+            if not old:
+                print(f"已不存在 {row['filename']}")
+                continue
+            if dry:
+                print(f"将删除 {' '.join(p.name for p in old)}")
+                continue
+            (root / "_deleted").mkdir(exist_ok=True)
+            for path in old:
+                shutil.move(str(path), str(root / "_deleted" / path.name))
+                done += 1
+            continue
+        old = root / row["filename"]
+        new = here / "replace" / row["filename"]
+        if old.exists() and md5(old) == row["md5"]:
+            print(f"已是新版 {row['filename']}")
             continue
         if dry:
-            print(f"将删除 {' '.join(p.name for p in old)}")
+            print(f"将替换 {row['filename']}")
             continue
-        (root / "_deleted").mkdir(exist_ok=True)
-        for path in old:
-            shutil.move(str(path), str(root / "_deleted" / path.name))
-            done += 1
-        continue
-    old = root / row["filename"]
-    new = here / "replace" / row["filename"]
-    if not new.exists():
-        print(f"缺新文件 {row['filename']}")
-        continue
-    if old.exists() and md5(old) == row["md5"]:
-        print(f"已是新版 {row['filename']}")
-        continue
-    if dry:
-        print(f"将替换 {row['filename']}")
-        continue
-    (root / "_replaced_backup").mkdir(exist_ok=True)
-    if old.exists():
-        shutil.copy2(old, root / "_replaced_backup" / old.name)
-    shutil.copy2(new, old)
-    done += 1
+        (root / "_replaced_backup").mkdir(exist_ok=True)
+        backup = root / "_replaced_backup" / old.name
+        if old.exists() and not backup.exists():
+            shutil.copy2(old, backup)
+        temp = old.with_name(old.name + ".tmp")
+        try:
+            shutil.copy2(new, temp)
+            temp.replace(old)
+        finally:
+            if temp.exists():
+                temp.unlink()
+        done += 1
 
-if dry:
-    print(f"以上为待处理项，去掉 --dry-run 再跑一次即执行")
-else:
+    if dry:
+        print(f"以上为待处理项，去掉 --dry-run 再跑一次即执行")
+        return 0
     left = [r["pmid"] for r in rows
-            if r["action"] == "delete" and targets(r["pmid"], r["filename"])]
+            if r["action"] == "delete" and targets(root, r["pmid"], r["filename"])]
     stale = [r["pmid"] for r in rows
-             if r["action"] == "replace"
-             and (not (root / r["filename"]).exists() or md5(root / r["filename"]) != r["md5"])]
+            if r["action"] == "replace"
+            and (not (root / r["filename"]).exists() or md5(root / r["filename"]) != r["md5"])]
     print(f"已处理 {done}/{len(rows)}")
     print(f"该删未删 {len(left)} 篇" + (f": {' '.join(left)}" if left else ""))
     print(f"替换不符 {len(stale)} 篇" + (f": {' '.join(stale)}" if stale else ""))
+    return 1 if left or stale else 0
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"清理失败: {exc}")
+        raise SystemExit(1)
 '''
 
 README = r"""# 全文替换包
 
-53 篇删除 + 15 篇替换。替换件均已校验为完整正文，旧版不可用或内容不符。
+{counts}。替换件均已校验为完整正文，旧版不可用或内容不符。
 
 ## 用法
 
@@ -125,46 +153,87 @@ def md5(path: Path) -> str:
 
 
 def merged_rows() -> list[dict]:
-    rows = list(csv.DictReader(open(HANDOFF / "recipient_cleanup.csv", encoding="utf-8-sig")))
+    with open(HANDOFF / "recipient_cleanup.csv", encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
     if not PENDING.exists():
         return rows
     by_pmid = {row["pmid"]: row for row in rows}
-    for row in csv.DictReader(open(PENDING, encoding="utf-8-sig")):
-        by_pmid[row["pmid"]] = row
+    with open(PENDING, encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            by_pmid[row["pmid"]] = row
     return list(by_pmid.values())
 
 
 def main() -> int:
     rows = merged_rows()
-    if DEST.exists():
-        shutil.rmtree(DEST)
-    (DEST / "replace").mkdir(parents=True)
-
-    manifest = []
+    missing = []
     for row in rows:
         src = Path(PDF_DIR) / row["filename"]
-        entry = {"pmid": row["pmid"], "action": row["action"],
-                 "filename": row["filename"], "size": "", "md5": ""}
-        if row["action"] == "replace":
-            if not src.exists():
-                logger.error(f"缺少替换文件 {src}")
-                continue
-            shutil.copy2(src, DEST / "replace" / row["filename"])
-            entry.update(size=src.stat().st_size, md5=md5(src))
-        manifest.append(entry)
-        record(f"package_{row['action']}", row["pmid"], src if row["action"] == "replace" else None,
-               package=DEST.name)
+        if row["action"] == "replace" and not src.is_file():
+            missing.append(f"{row['pmid']}: {src}")
+    if missing:
+        logger.error("缺少替换文件，未改动现有清理包: " + "; ".join(missing))
+        return 1
 
-    with open(DEST / "manifest.csv", "w", newline="", encoding="utf-8-sig") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(manifest[0]))
-        writer.writeheader()
-        writer.writerows(manifest)
-    with open(DEST / "apply_cleanup.py", "w", encoding="utf-8") as fh:
-        fh.write(APPLY_PY)
-    with open(DEST / "README.md", "w", encoding="utf-8") as fh:
-        fh.write(README.replace("53 篇删除 + 15 篇替换",
-                                f"{sum(m['action'] == 'delete' for m in manifest)} 篇删除 + "
-                                f"{sum(m['action'] == 'replace' for m in manifest)} 篇替换"))
+    HANDOFF.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".delivery_staging_", dir=str(HANDOFF)))
+    backup = DEST.with_name(DEST.name + "_previous")
+    try:
+        (staging / "replace").mkdir()
+        manifest = []
+        for row in rows:
+            src = Path(PDF_DIR) / row["filename"]
+            entry = {"pmid": row["pmid"], "action": row["action"],
+                     "filename": row["filename"], "size": "", "md5": ""}
+            if row["action"] == "replace":
+                shutil.copy2(src, staging / "replace" / row["filename"])
+                entry.update(size=src.stat().st_size, md5=md5(src))
+            manifest.append(entry)
+
+        for entry in manifest:
+            if entry["action"] != "replace":
+                continue
+            copied = staging / "replace" / entry["filename"]
+            if (not copied.is_file() or copied.stat().st_size != entry["size"]
+                    or md5(copied) != entry["md5"]):
+                raise RuntimeError(f"替换件复制校验失败: {entry['filename']}")
+        if len(manifest) != len(rows):
+            raise RuntimeError(f"清单数量不符: {len(manifest)}/{len(rows)}")
+
+        fields = ["pmid", "action", "filename", "size", "md5"]
+        with open(staging / "manifest.csv", "w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(manifest)
+        counts = (f"{sum(m['action'] == 'delete' for m in manifest)} 篇删除 + "
+                  f"{sum(m['action'] == 'replace' for m in manifest)} 篇替换")
+        with open(staging / "apply_cleanup.py", "w", encoding="utf-8") as fh:
+            fh.write(APPLY_PY)
+        with open(staging / "README.md", "w", encoding="utf-8") as fh:
+            fh.write(README.replace("{counts}", counts))
+
+        if backup.exists():
+            shutil.rmtree(backup)
+        if DEST.exists():
+            DEST.replace(backup)
+        try:
+            staging.replace(DEST)
+        except Exception:
+            if backup.exists() and not DEST.exists():
+                backup.replace(DEST)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    except Exception as exc:
+        if staging.exists():
+            shutil.rmtree(staging)
+        logger.error(f"构建清理包失败，保留原有清理包: {exc}")
+        return 1
+
+    for row in rows:
+        src = Path(PDF_DIR) / row["filename"]
+        record(f"package_{row['action']}", row["pmid"],
+               src if row["action"] == "replace" else None, package=DEST.name)
 
     logger.info(f"清理包 {len(manifest)} 篇（删 {sum(m['action'] == 'delete' for m in manifest)}，"
                 f"换 {sum(m['action'] == 'replace' for m in manifest)}）-> {DEST}")

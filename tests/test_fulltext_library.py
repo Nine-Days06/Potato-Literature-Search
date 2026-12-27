@@ -1,6 +1,7 @@
 """相关全文库查询与清理测试。"""
 
 import sqlite3
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from downloader import fulltext_library as lib
 from scripts.recheck_with_docling import mode_of
 from utils.db import (
     CREATE_ARTICLES_SQL,
+    CREATE_FILTER_LOG_SQL,
     CREATE_LLM_VALIDATION_SQL,
 )
 
@@ -24,6 +26,7 @@ class TestRelevantFulltext(unittest.TestCase):
 
         conn = sqlite3.connect(self.db)
         conn.execute(CREATE_ARTICLES_SQL)
+        conn.execute(CREATE_FILTER_LOG_SQL)
         conn.execute(CREATE_LLM_VALIDATION_SQL)
         rows = [
             ("1", "RELEVANT", None),
@@ -64,11 +67,52 @@ class TestRelevantFulltext(unittest.TestCase):
             (self.pdf_dir / f"{pmid}.pdf").write_bytes(b"%PDF")
         (self.pdf_dir / "notes.txt").write_text("keep", encoding="utf-8")
 
+        with patch("utils.audit.OUTPUT_DIR", Path(self._tmp.name)):
+            stats = lib.prune_relevant_fulltext(self.db)
+
+        self.assertEqual(sorted(p.name for p in self.pdf_dir.iterdir()),
+                         ["1.pdf", "_quarantine", "notes.txt"])
+        self.assertEqual(sorted(p.name for p in (self.pdf_dir / "_quarantine").iterdir()),
+                         ["2.pdf", "4.pdf"])
+        self.assertEqual(stats, {"removed": 2, "relevant": 3})
+        audit_file = Path(self._tmp.name) / "logs" / "fulltext_audit.jsonl"
+        records = [json.loads(line) for line in
+                   audit_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["pmid"] for r in records], ["2", "4"])
+        self.assertTrue(all(r["op"] == "quarantine" for r in records))
+
+    def test_prune_empty_relevant_set_keeps_files(self):
+        (self.pdf_dir / "2.pdf").write_bytes(b"%PDF")
+        (self.pdf_dir / "4.pdf").write_bytes(b"%PDF")
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("DELETE FROM llm_validation")
+            conn.commit()
+        finally:
+            conn.close()
+
         stats = lib.prune_relevant_fulltext(self.db)
 
         self.assertEqual(sorted(p.name for p in self.pdf_dir.iterdir()),
-                         ["1.pdf", "notes.txt"])
-        self.assertEqual(stats, {"removed": 2, "relevant": 3})
+                         ["2.pdf", "4.pdf"])
+        self.assertEqual(stats, {"removed": 0, "relevant": 0})
+
+
+class TestPruneCallSites(unittest.TestCase):
+    def test_step_export_prunes_only_when_pubmed_export_exists(self):
+        import main
+
+        def call(raw, filtered, field):
+            with patch("cleaner.llm_validator._export_raw_csv", return_value=raw), \
+                 patch("cleaner.llm_validator._export_filtered_csv", return_value=filtered), \
+                 patch("cleaner.llm_validator._export_external_csv", return_value=None), \
+                 patch("cleaner.llm_validator.export_by_research_field", return_value=field), \
+                 patch("downloader.fulltext_library.prune_relevant_fulltext") as prune:
+                main.step_export()
+                return prune.called
+
+        self.assertFalse(call(None, None, []))
+        self.assertTrue(call(Path("raw.csv"), None, []))
 
 
 class TestDoclingCommand(unittest.TestCase):

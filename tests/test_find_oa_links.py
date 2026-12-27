@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import find_oa_links  # noqa: E402
 import downloader.fulltext_library as fulltext_library  # noqa: E402
+from utils.db import CREATE_FILTER_LOG_SQL
 
 
 class TestExtractCandidates(unittest.TestCase):
@@ -41,6 +42,7 @@ class TestFindLinks(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("CREATE TABLE articles (pmid TEXT, doi TEXT, title TEXT, authors TEXT,"
                          " pub_year TEXT, journal TEXT, pmc_id TEXT, source TEXT)")
+            conn.execute(CREATE_FILTER_LOG_SQL)
             conn.execute(
                 "CREATE TABLE llm_validation (pmid TEXT PRIMARY KEY, llm_verdict TEXT,"
                 " human_review TEXT, reason TEXT, research_field TEXT,"

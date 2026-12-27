@@ -888,6 +888,9 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
     logger.info("阶段四：下载 OA 全文（仅 PDF）")
     logger.info("=" * 60)
 
+    prior_checkpoint = _load_pdf_checkpoint() if pmids is not None else []
+    resolved_pmids: set[str] = set()
+
     # 1. 查找复核通过且有 PMC ID 的相关文献
     query = """
     SELECT a.pmid, a.pmc_id
@@ -955,6 +958,7 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
         pmid = info.get("pmid", "")
         if _existing_fulltext_path(pmid):
             skip_count += 1
+            resolved_pmids.add(pmid)
             continue
         network_failed_items.append({
             "pmc_id": pid,
@@ -973,6 +977,7 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
 
             if _existing_fulltext_path(info["pmid"]):
                 skip_count += 1
+                resolved_pmids.add(info["pmid"])
                 continue
 
             meta = {
@@ -993,6 +998,7 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
             meta = future_to_meta[future]
             if ok:
                 pdf_success_count += 1
+                resolved_pmids.add(meta["pmid"])
             else:
                 failed_count += 1
                 failed_items.append(meta)
@@ -1038,6 +1044,7 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
                 ok = future.result()
                 if ok:
                     retry_success_pdf += 1
+                    resolved_pmids.add(retry_future_to_meta[future]["pmid"])
                 else:
                     retry_fail.append(retry_future_to_meta[future])
 
@@ -1049,14 +1056,36 @@ def run_pdf_download(db_path: Path = DB_PATH, pmids: set[str] | None = None):
         )
 
     # 5. 导出最终失败链接列表
-    if failed_items:
-        failed_csv = export_failed_links_csv(failed_items)
+    checkpoint_items = []
+    if pmids is not None:
+        checkpoint_by_pmid = {
+            item["pmid"]: item
+            for item in prior_checkpoint
+            if item.get("pmid") not in resolved_pmids
+        }
+        checkpoint_by_pmid.update({
+            item["pmid"]: {
+                "pmid": item["pmid"],
+                "pmc_id": item["pmc_id"],
+                "links": item["links"],
+            }
+            for item in failed_items
+        })
+        checkpoint_items = list(checkpoint_by_pmid.values())
+    elif failed_items:
         checkpoint_items = [
             {"pmid": item["pmid"], "pmc_id": item["pmc_id"], "links": item["links"]}
             for item in failed_items
         ]
+
+    if failed_items:
+        failed_csv = export_failed_links_csv(failed_items)
+    if checkpoint_items:
         _save_pdf_checkpoint(checkpoint_items)
-        logger.info(f"仍有 {len(failed_items)} 篇下载失败，失败链接清单: {failed_csv}，运行 --step pdf-retry 可续跑。")
+        if failed_items:
+            logger.info(f"仍有 {len(failed_items)} 篇下载失败，失败链接清单: {failed_csv}，运行 --step pdf-retry 可续跑。")
+        else:
+            logger.info(f"本次下载完成，保留范围外待重试 {len(checkpoint_items)} 篇。")
     elif pdf_success_count + failed_count + skip_count > 0:
         _clear_pdf_checkpoint()
         logger.info("所有下载任务均已成功完成。")

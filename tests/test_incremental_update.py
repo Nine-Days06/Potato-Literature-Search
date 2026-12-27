@@ -1,4 +1,6 @@
 import sys
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -23,20 +25,25 @@ class TestStageSelection(unittest.TestCase):
     但实际执行只看 --skip-*，导致 --export-since 明明是"仅导出"却先跑了 1-3。
     """
 
-    def _run(self, argv):
+    def _run(self, argv, download_ret=None):
         """执行 main()，返回各阶段是否被调用的记录"""
         calls = {}
 
         def rec(name, ret=None):
             def inner(*a, **kw):
                 calls[name] = True
+                calls[f"{name}_args"] = a
+                calls[f"{name}_kwargs"] = kw
                 return ret
             return inner
 
         with patch.object(sys, "argv", ["incremental_update.py"] + argv), \
              patch.object(iu, "init_db"), \
              patch.object(iu, "run_incremental_download",
-                          side_effect=rec("download", [])), \
+                          side_effect=rec(
+                              "download",
+                              [] if download_ret is None else download_ret,
+                          )), \
              patch.object(iu, "run_parse", side_effect=rec("parse")), \
              patch.object(iu, "run_incremental_hard_filter", side_effect=rec("filter")), \
              patch.object(iu, "run_validation", side_effect=rec("validate")), \
@@ -46,7 +53,8 @@ class TestStageSelection(unittest.TestCase):
                           side_effect=rec("export_filtered", Path("out_filtered.csv"))), \
              patch.object(iu, "export_by_research_field",
                           side_effect=rec("export_by_field", [Path("out_植物保护.csv")])), \
-             patch("downloader.fulltext_library.prune_relevant_fulltext"), \
+             patch("downloader.fulltext_library.prune_relevant_fulltext",
+                   side_effect=rec("prune")), \
              patch.object(iu, "get_removed_pmids", side_effect=rec("removed", set())), \
              patch.object(iu, "mark_removed_pmids"):
             iu.main()
@@ -141,6 +149,88 @@ class TestStageSelection(unittest.TestCase):
         self.assertTrue(calls.get("export"))
         self.assertTrue(calls.get("export_filtered"))
         self.assertTrue(calls.get("export_by_field"))
+        self.assertTrue(calls.get("prune"))
+
+    def test_default_run_does_not_prune(self):
+        calls = self._run([])
+        self.assertNotIn("prune", calls)
+
+    def test_mark_removed_reuses_download_removed_set(self):
+        class Result(list):
+            removed_pmids = {"9"}
+
+        with patch.object(sys, "argv", ["incremental_update.py", "--mark-removed"]), \
+             patch.object(iu, "init_db"), \
+             patch.object(iu, "run_incremental_download", return_value=Result()), \
+             patch.object(iu, "run_parse"), \
+             patch.object(iu, "run_incremental_hard_filter"), \
+             patch.object(iu, "get_removed_pmids",
+                          side_effect=AssertionError("不应重复查询")), \
+             patch.object(iu, "mark_removed_pmids") as mark:
+            iu.main()
+        mark.assert_called_once_with(iu.DB_PATH, {"9"})
+
+    def test_parse_receives_only_new_batch_files(self):
+        new_files = [Path("batch_00002.xml")]
+        calls = self._run([], download_ret=new_files)
+        self.assertEqual(
+            calls["parse_kwargs"]["xml_files"], new_files
+        )
+
+    def test_skip_download_parse_scans_full_directory(self):
+        calls = self._run(["--skip-download"])
+        self.assertIsNone(calls["parse_kwargs"]["xml_files"])
+
+
+class TestIncrementalDownloadMerge(unittest.TestCase):
+    def test_failed_pmids_are_not_added_to_accumulated_list(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+        from downloader import incremental_downloader as dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pmid_list.json").write_text(
+                json.dumps({"query": "old", "total": 1, "pmids": ["1"]}),
+                encoding="utf-8",
+            )
+
+            def fake_download(pmids, out_dir=None, query=None, failed_pmids=None):
+                failed_pmids.extend(["2"])
+                return [root / "batch_00001.xml"]
+
+            with patch.object(dl, "RAW_XML_DIR", root), \
+                 patch.object(dl, "fetch_all_pmids_for_query",
+                              return_value=["1", "2"]), \
+                 patch.object(dl, "download_xml_batches",
+                              side_effect=fake_download):
+                result = dl.run_incremental_download(
+                    new_query="new", new_year_min=2020, new_year_max=2020,
+                )
+
+            saved = json.loads((root / "pmid_list.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["pmids"], ["1"])
+        self.assertEqual(result.removed_pmids, set())
+
+    def test_no_added_returns_removed_without_losing_history(self):
+        from pathlib import Path
+        from downloader import incremental_downloader as dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pmid_list.json").write_text(
+                json.dumps({"query": "old", "total": 2, "pmids": ["1", "2"]}),
+                encoding="utf-8",
+            )
+            with patch.object(dl, "RAW_XML_DIR", root), \
+                 patch.object(dl, "fetch_all_pmids_for_query", return_value=["1"]):
+                result = dl.run_incremental_download(
+                    new_query="new", new_year_min=2020, new_year_max=2020,
+                )
+            saved = json.loads((root / "pmid_list.json").read_text(encoding="utf-8"))
+        self.assertEqual(result, [])
+        self.assertEqual(result.removed_pmids, {"2"})
+        self.assertEqual(saved["pmids"], ["1", "2"])
 
 
 if __name__ == "__main__":

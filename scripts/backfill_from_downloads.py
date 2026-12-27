@@ -66,6 +66,7 @@ def candidates() -> list[tuple[str, str, str]]:
         rows = conn.execute(
             "SELECT a.pmid, a.title, COALESCE(a.doi, '') FROM articles a JOIN llm_validation v ON v.pmid = a.pmid "
             "WHERE (v.human_review = 'Y' OR (v.human_review IS NULL AND v.llm_verdict = 'RELEVANT')) "
+            "AND NOT EXISTS (SELECT 1 FROM filter_log f WHERE f.pmid = v.pmid AND f.stage = 'query_removed') "
             "AND COALESCE(a.source, 'pubmed') != 'potato_ai' AND a.title != ''"
         ).fetchall()
     return [(p, t, d.lower()) for p, t, d in rows if not any((PDF_DIR / f"{p}{e}").exists() for e in (".pdf", ".txt", ".xml"))]
