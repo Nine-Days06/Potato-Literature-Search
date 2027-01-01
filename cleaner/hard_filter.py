@@ -299,7 +299,7 @@ def run_incremental_hard_filter(db_path: Path = DB_PATH) -> dict:
       2. 且未经过 LLM 验证（llm_validation 中不存在）
     历史上已通过硬过滤并完成 LLM 验证的文献会回填 hard_filter_pass 标记
     （reason='backfilled_validated'），此后不再重复扫描。
-    重复标题检测仍需全量扫描（涉及旧文献），但只标记新 PMID。
+    重复标题检测需同步受影响的旧 PMID，保证与全量运行一致。
     """
     db_path = Path(db_path)
     logger.info("=" * 60)
@@ -332,6 +332,20 @@ def run_incremental_hard_filter(db_path: Path = DB_PATH) -> dict:
             AND a.pmid NOT IN (SELECT pmid FROM llm_validation)
         """).fetchall()
 
+        dup_pmids = find_duplicate_titles(db_path, conn=conn)
+        stages = {row["pmid"]: (row["stage"], row["reason"]) for row in conn.execute(
+            "SELECT pmid, stage, reason FROM filter_log"
+        )}
+        changed = {pmid for pmid in dup_pmids
+                   if stages.get(pmid) != ("hard_filter", "duplicate_title")}
+        changed |= {pmid for pmid, stage in stages.items()
+                    if stage == ("hard_filter", "duplicate_title") and pmid not in dup_pmids}
+        known = {row["pmid"] for row in rows}
+        for pmid in sorted(changed - known):
+            row = conn.execute("SELECT * FROM articles WHERE pmid = ?", (pmid,)).fetchone()
+            if row is not None:
+                rows.append(row)
+
     if not rows:
         logger.info("无新增 PMID 需要硬过滤")
         return {
@@ -339,11 +353,7 @@ def run_incremental_hard_filter(db_path: Path = DB_PATH) -> dict:
             "reason_counts": {}, "backfilled": backfilled,
         }
 
-    logger.info(f"增量硬过滤: 待处理 {len(rows)} 篇新文献")
-
-    # 先全量检测重复标题（需对比旧文献）
-    with get_conn(db_path) as conn:
-        dup_pmids = find_duplicate_titles(db_path, conn=conn)
+    logger.info(f"增量硬过滤: 待处理 {len(rows)} 篇新增或重复状态变化的文献")
     logger.info(f"全量重复标题检测: 共 {len(dup_pmids)} 篇重复")
 
     # 仅保留新增 PMID 中的重复项
@@ -387,6 +397,33 @@ def run_incremental_hard_filter(db_path: Path = DB_PATH) -> dict:
         "reason_counts": acc.reason_counts,
         "backfilled": backfilled,
     }
+
+
+def restore_matching_pmids(db_path: Path, matched_pmids: set[str]) -> int:
+    """恢复重新命中的记录，重判机械规则并保留 LLM 和人工结论。"""
+    now = now_iso()
+    with get_conn(db_path) as conn:
+        rows = [row for row in conn.execute("""
+            SELECT a.* FROM articles a JOIN filter_log f ON f.pmid = a.pmid
+            WHERE f.stage = 'query_removed'
+        """) if row["pmid"] in matched_pmids]
+        if not rows:
+            return 0
+        conn.executemany("DELETE FROM filter_log WHERE pmid = ? AND stage = 'query_removed'",
+                         [(row["pmid"],) for row in rows])
+        duplicates = find_duplicate_titles(db_path, conn=conn)
+        acc = _FilterAccumulator()
+        for row in rows:
+            _evaluate_row(row, duplicates, acc, now)
+        conn.executemany(INSERT_LOG_SQL, acc.log_rows)
+        conn.executemany(INSERT_REVIEW_SQL, acc.review_rows)
+        conn.executemany(INSERT_PASS_SQL, [
+            (row["pmid"], "query_restored", now) for row in rows
+            if row["pmid"] not in acc.filtered_pmids | acc.review_pmids
+        ])
+        conn.executemany("UPDATE llm_validation SET validated_at = ? WHERE pmid = ?",
+                         [(now, row["pmid"]) for row in rows])
+    return len(rows)
 
 
 def mark_removed_pmids(db_path: Path, removed_pmids: set[str], reason: str = "query_removed"):

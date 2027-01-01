@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,7 +49,7 @@ class TestMissingFulltextExport(unittest.TestCase):
                 + [("10", "NOT_RELEVANT")],
             )
         for name in ("1.pdf", "2.xml", "3.txt", "9.pdf.part"):
-            (self.pdfs / name).write_bytes(b"existing")
+            (self.pdfs / name).write_bytes(b"existing" * 500)
         self.addCleanup(patch.stopall)
         patch.object(fulltext_library, "PDF_DIR", self.pdfs).start()
         patch.object(export, "OUTPUT_DIR", root / "output").start()
@@ -69,7 +70,9 @@ class TestMissingFulltextExport(unittest.TestCase):
         self.assertNotIn("10", [row["pmid"] for row in manifest])
         self.assertEqual(batch[1]["year"], "")
 
-    def test_encoding_output_and_read_only(self):
+    @patch.object(export, "datetime")
+    def test_encoding_output_and_read_only(self, clock):
+        clock.now.return_value = datetime(2027, 1, 1)
         original_db = self.db.read_bytes()
         originals = {p.name: p.read_bytes() for p in self.pdfs.iterdir()}
         batch_path, manifest_path, counts = export.export_missing_fulltext(self.db)

@@ -58,9 +58,20 @@ class TestRelevantFulltext(unittest.TestCase):
         self.assertEqual(lib.relevant_pmids(self.db), {"1", "3", "5"})
 
     def test_existing_fulltext_path_checks_all_suffixes(self):
-        (self.pdf_dir / "1.txt").write_text("full text", encoding="utf-8")
+        (self.pdf_dir / "1.txt").write_text("full text" * 500, encoding="utf-8")
         self.assertEqual(lib.existing_fulltext_path("1").name, "1.txt")
         self.assertIsNone(lib.existing_fulltext_path("5"))
+
+    def test_lookup_agrees_across_downloaders_and_skips_empty_or_small_files(self):
+        from downloader import pdf_downloader as pdf, tdm_downloader as tdm
+        (self.pdf_dir / "1.pdf").write_bytes(b"")
+        (self.pdf_dir / "1.xml").write_bytes(b"x" * lib.MIN_VALID_BYTES)
+        (self.pdf_dir / "1.txt").write_bytes(b"x" * (lib.MIN_VALID_BYTES + 1))
+        (self.pdf_dir / "2.pdf").mkdir()
+        with patch.object(pdf, "PDF_DIR", self.pdf_dir), patch.object(tdm, "PDF_DIR", self.pdf_dir):
+            for lookup in (lib.existing_fulltext_path, pdf._existing_fulltext_path, tdm.local_fulltext_path):
+                self.assertEqual(lookup("1"), self.pdf_dir / "1.txt")
+                self.assertIsNone(lookup("2"))
 
     def test_prune_removes_only_flipped_copies(self):
         for pmid in ("1", "2", "4"):

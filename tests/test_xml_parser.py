@@ -57,6 +57,37 @@ class TestParseArticleIdType(unittest.TestCase):
 
 
 class TestRunParseFileSelection(unittest.TestCase):
+    def test_book_chapter_is_parsed_without_reference_ids(self):
+        from parser.xml_parser import _parse_xml_content
+        xml = '''<PubmedArticleSet><PubmedBookArticle><BookDocument>
+        <PMID>123</PMID><ArticleTitle>Potato <i>chapter</i></ArticleTitle>
+        <Book><BookTitle>Plant book</BookTitle><PubDate><Year>2000</Year></PubDate></Book>
+        <ContributionDate><Year>2020</Year><Month>2</Month></ContributionDate>
+        <Abstract><AbstractText>Chapter abstract.</AbstractText></Abstract>
+        <ArticleIdList><ArticleId IdType="doi">10.1234/chapter</ArticleId></ArticleIdList>
+        <AuthorList><Author><LastName>Smith</LastName><ForeName>Jane</ForeName></Author></AuthorList>
+        <Language>eng</Language><PublicationType>Review</PublicationType>
+        <ReferenceList><Reference><ArticleIdList>
+        <ArticleId IdType="doi">10.9999/reference</ArticleId>
+        </ArticleIdList></Reference></ReferenceList>
+        </BookDocument><PubmedBookData><ArticleIdList>
+        <ArticleId IdType="pubmed">123</ArticleId></ArticleIdList></PubmedBookData>
+        </PubmedBookArticle></PubmedArticleSet>'''
+        rec = parse_article(etree.fromstring(xml)[0], "book.xml")
+        self.assertEqual((rec["pmid"], rec["title"], rec["abstract"]),
+                         ("123", "Potato chapter", "Chapter abstract."))
+        self.assertEqual((rec["pub_year"], rec["journal"], rec["doi"]),
+                         (2020, "Plant book", "10.1234/chapter"))
+        self.assertEqual((rec["authors"], rec["language"], rec["article_types"]),
+                         ("Smith Jane", "eng", "Review"))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "book.xml"
+            mixed = xml.replace("</PubmedArticleSet>", XML_WITH_REFS + "</PubmedArticleSet>")
+            path.write_text(mixed, encoding="utf8")
+            rows, skipped = _parse_xml_content(path, path.name)
+            self.assertEqual((len(rows), skipped), (2, 0))
+            self.assertEqual({r[0] for r in rows}, {"123", "42401621"})
+
     def test_explicit_files_skip_other_batches_in_directory(self):
         from parser.xml_parser import run_parse
 

@@ -44,12 +44,11 @@ def _output_dir(subdir: str) -> Path:
 
 
 def latest_integrity_csv() -> Path:
-    files = [
-        p for p in _output_dir(SUBDIR_FAILURE).glob("fulltext_integrity_[0-9]*.csv")
-    ]
-    if not files:
+    from downloader.fulltext_library import latest_main_integrity_csv
+    path = latest_main_integrity_csv(_output_dir(SUBDIR_FAILURE), Path(PDF_DIR))
+    if path is None:
         raise SystemExit("未找到 fulltext_integrity_*.csv，先跑 check_fulltext_integrity.py")
-    return max(files, key=lambda p: p.stat().st_mtime)
+    return path
 
 
 def clean_markdown(text: str) -> str:
@@ -86,31 +85,35 @@ def mode_of(row: dict, requested: str) -> str:
 
 def recheck(rows: list[dict], source_dir: Path = Path(PDF_DIR), pages: str = "1-2",
             ocr_mode: str = "auto-split",
-            keep_workdir: bool = False) -> list[dict]:
+            keep_workdir: bool = False, records: dict | None = None) -> list[dict]:
     """对给定行重抽并重判，返回更新后的行；Docling 未产出的行原样返回。"""
     if not rows:
         return []
 
     logger.info(f"待 Docling 复核 {len(rows)} 篇")
-    records = load_records(DB_PATH)
+    if records is None:
+        records = load_records(DB_PATH)
     workdir = Path(tempfile.mkdtemp(prefix="docling_in_"))
     outdir = Path(tempfile.mkdtemp(prefix="docling_out_"))
     started = time.time()
 
     try:
-        groups: dict[str, list[dict]] = {}
+        groups: dict[tuple[str, str], list[dict]] = {}
         for row in rows:
-            groups.setdefault(mode_of(row, ocr_mode), []).append(row)
-        for mode, group in groups.items():
+            key = (mode_of(row, ocr_mode), Path(row["file"]).suffix.lstrip("."))
+            groups.setdefault(key, []).append(row)
+        for (mode, suffix), group in groups.items():
             logger.info(f"[{mode}] {len(group)} 篇")
-            stage_files([r["file"] for r in group], workdir / mode, source_dir)
-            run_docling(workdir / mode, outdir / mode, pages, mode)
+            group_dir = f"{mode}_{suffix}"
+            stage_files([r["file"] for r in group], workdir / group_dir, source_dir)
+            run_docling(workdir / group_dir, outdir / group_dir, pages, mode)
 
         result = []
         missing = 0
         for row in rows:
             pmid = row["pmid"]
-            md_path = next(outdir.rglob(f"{pmid}.md"), None)
+            group_dir = f"{mode_of(row, ocr_mode)}_{Path(row['file']).suffix.lstrip('.')}"
+            md_path = next((outdir / group_dir).rglob(f"{Path(row['file']).stem}.md"), None)
             if md_path is None:
                 missing += 1
                 result.append(row)
@@ -123,6 +126,7 @@ def recheck(rows: list[dict], source_dir: Path = Path(PDF_DIR), pages: str = "1-
             updated["pmid"], updated["file"] = pmid, row["file"]
             updated["suffix"], updated["size_kb"] = row.get("suffix", ""), row.get("size_kb", "")
             updated["dup_group"] = row.get("dup_group", "")
+            updated["source_dir"] = str(source_dir.resolve())
             result.append(updated)
     finally:
         if not keep_workdir:
@@ -153,8 +157,8 @@ def main() -> int:
 
     source = args.csv or latest_integrity_csv()
     wanted = {v.strip() for v in args.verdicts.split(",") if v.strip()}
-    with open(source, encoding="utf-8-sig", newline="") as fh:
-        rows = [r for r in csv.DictReader(fh) if r["verdict"] in wanted]
+    from downloader.fulltext_library import load_main_integrity_rows
+    rows = [r for r in load_main_integrity_rows(source, Path(PDF_DIR)) if r["verdict"] in wanted]
     if args.limit:
         rows = rows[: args.limit]
     if not rows:

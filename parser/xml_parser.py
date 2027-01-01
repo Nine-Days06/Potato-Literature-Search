@@ -57,11 +57,12 @@ def _join(items: list[str], sep: str = "|") -> str:
 
 def parse_article(article_el: etree._Element, source_file: str) -> dict | None:
     """
-    解析单个 <PubmedArticle> 元素，返回字段字典。
+    解析单个 PubmedArticle 或 PubmedBookArticle，返回字段字典。
     解析失败返回 None。
     """
     try:
-        mc = article_el.find("MedlineCitation")
+        is_book = article_el.tag == "PubmedBookArticle"
+        mc = article_el.find("BookDocument" if is_book else "MedlineCitation")
         if mc is None:
             return None
 
@@ -69,7 +70,7 @@ def parse_article(article_el: etree._Element, source_file: str) -> dict | None:
         if not pmid:
             return None
 
-        art = mc.find("Article")
+        art = mc if is_book else mc.find("Article")
         if art is None:
             return None
 
@@ -106,6 +107,10 @@ def parse_article(article_el: etree._Element, source_file: str) -> dict | None:
 
         # ── 发表日期 ─────────────────────────────────────────
         pub_date = art.find(".//Journal/JournalIssue/PubDate")
+        if is_book:
+            pub_date = art.find("ContributionDate")
+            if pub_date is None:
+                pub_date = art.find("Book/PubDate")
         pub_year  = None
         pub_month = ""
         if pub_date is not None:
@@ -129,17 +134,21 @@ def parse_article(article_el: etree._Element, source_file: str) -> dict | None:
         # ── 期刊 ─────────────────────────────────────────────
         journal_el   = art.find(".//Journal/Title")
         journal      = journal_el.text.strip() if journal_el is not None else ""
+        if is_book:
+            book_title = art.find("Book/BookTitle")
+            journal = "".join(book_title.itertext()).strip() if book_title is not None else ""
         jabbr_el     = art.find(".//Journal/ISOAbbreviation")
         journal_abbr = jabbr_el.text.strip() if jabbr_el is not None else ""
 
         # ── DOI / PMC ────────────────────────────────────────
         # 仅从 ArticleIdList 提取；不得用 .//ArticleId，
         # 否则会穿透到 ReferenceList（参考文献）的 ArticleId，污染真实值。
-        pd_el  = article_el.find("PubmedData")
+        pd_el  = article_el.find("PubmedBookData" if is_book else "PubmedData")
         doi    = ""
         pmc_id = ""
-        if pd_el is not None:
-            aid_list = pd_el.find("ArticleIdList")
+        id_parents = [mc, pd_el] if is_book else [pd_el]
+        for parent in id_parents:
+            aid_list = parent.find("ArticleIdList") if parent is not None else None
             if aid_list is not None:
                 for aid in aid_list.findall("ArticleId"):
                     id_type = aid.get("IdType", "")
@@ -152,7 +161,7 @@ def parse_article(article_el: etree._Element, source_file: str) -> dict | None:
         # ── 文章类型 ─────────────────────────────────────────
         article_types = _join([
             pt.text.strip()
-            for pt in art.findall(".//PublicationType")
+            for pt in art.findall("PublicationType") + art.findall("PublicationTypeList/PublicationType")
             if pt.text
         ])
 
@@ -214,9 +223,9 @@ def _parse_xml_content(xml_path: Path, source_name: str) -> tuple[list[tuple], i
         logger.error(f"XML 语法错误，跳过 {source_name}: {e}")
         return [], 0
 
-    articles = tree.findall(".//PubmedArticle")
+    articles = list(tree.iter("PubmedArticle", "PubmedBookArticle"))
     if not articles:
-        logger.warning(f"{source_name} 中未找到 PubmedArticle 元素")
+        logger.warning(f"{source_name} 中未找到 PubMed 文献元素")
         return [], 0
 
     rows = []

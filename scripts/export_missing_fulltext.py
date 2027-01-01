@@ -34,6 +34,7 @@ import sys
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -128,7 +129,7 @@ def _output_dir(subdir: str) -> Path:
 def export_missing_fulltext(db_path: Path | None = None) -> tuple[Path, Path, dict]:
     batch, manifest = collect_missing(Path(db_path or DB_PATH))
     out = _output_dir(SUBDIR_EXPORT_FULL)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    stamp = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex}"
     batch_path = out / f"missing_fulltext_batch_{stamp}.json"
     manifest_path = out / f"missing_fulltext_manifest_{stamp}.csv"
     # JSON 导入器不接受 BOM；CSV 使用 BOM 便于 Excel 打开。

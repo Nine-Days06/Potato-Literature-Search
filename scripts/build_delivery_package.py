@@ -31,10 +31,8 @@ def md5(path):
     return h.hexdigest()
 
 def targets(root, pmid, filename):
-    path = root / filename
-    if path.exists():
-        return [path]
-    return [p for p in sorted(root.glob(pmid + ".*")) if p.suffix in (".pdf", ".txt", ".xml")]
+    return [p for p in sorted(root.glob(pmid + ".*"))
+            if p.is_file() and p.suffix.lower() in (".pdf", ".txt", ".xml")]
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]

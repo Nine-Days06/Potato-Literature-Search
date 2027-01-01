@@ -44,6 +44,7 @@ from config.settings import (
 )
 from utils.db import get_conn
 from utils.logger import get_logger
+from downloader.fulltext_library import existing_fulltext_path, FULLTEXT_SUFFIXES, MIN_VALID_BYTES
 
 logger = get_logger("tdm_downloader", log_dir=LOG_DIR)
 
@@ -67,11 +68,7 @@ CROSSREF_API_URL = "https://api.crossref.org/works/"
 
 SPRINGER_TDM_INTERVAL = 2.0
 
-# 全文文件可能出现的扩展名（PDF 来自 Wiley / PMC，XML 来自 Elsevier，TXT 来自 PMC 回退）
-FULLTEXT_SUFFIXES = (".pdf", ".xml", ".txt")
 
-# 判为「合法全文」的最小体积。XML 全文正常 20KB-1MB，PDF 数 MB。
-MIN_VALID_BYTES = 2048
 
 PLAN_FIELDS = ["pmid", "doi", "publisher", "title", "journal", "pub_year", "pmc_id"]
 FAILED_FIELDS = ["pmid", "doi", "publisher", "status", "detail"]
@@ -114,11 +111,7 @@ def classify_doi(doi: str | None) -> str | None:
 
 def local_fulltext_path(pmid: str) -> Path | None:
     """已存在的全文文件路径（按 FULLTEXT_SUFFIXES 顺序找），没有则 None"""
-    for suffix in FULLTEXT_SUFFIXES:
-        path = PDF_DIR / f"{pmid}{suffix}"
-        if path.exists() and path.stat().st_size > MIN_VALID_BYTES:
-            return path
-    return None
+    return existing_fulltext_path(pmid, Path(PDF_DIR))
 
 
 def _available_channels() -> dict[str, bool]:
@@ -370,12 +363,17 @@ def download_elsevier(doi: str, dest: Path, use_proxy: bool = False) -> tuple[bo
             if not _elsevier_has_fulltext(body):
                 # 有 key 但无内容权限：Elsevier 仍回 200，只是正文缺失
                 return False, "no_entitlement"
+            temp = dest.with_name(dest.name + ".part")
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(body)
+                temp.write_bytes(body)
+                temp.replace(dest)
                 return True, "ok"
             except Exception as exc:
                 return False, f"save_error: {exc}"
+            finally:
+                if temp.exists():
+                    temp.unlink()
         if resp.status_code in (401, 403):
             return False, "access_denied"
         if resp.status_code == 404:

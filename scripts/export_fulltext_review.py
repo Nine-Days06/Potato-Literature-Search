@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from config.settings import DATA_DIR, DB_PATH, OUTPUT_DIR, PDF_DIR, SUBDIR_FAILURE
-from downloader.fulltext_library import load_records, logger
+from downloader.fulltext_library import load_records, logger, latest_main_integrity_csv, load_main_integrity_rows
 
 REVIEW_FIELDS = [
     "pmid", "file", "verdict", "reason", "title_cov", "ngram_cov",
@@ -37,6 +37,8 @@ def _failure_dir() -> Path:
 
 
 def latest(pattern: str, exclude: str = "") -> Path | None:
+    if pattern == "fulltext_integrity_[0-9]*.csv":
+        return latest_main_integrity_csv(_failure_dir(), Path(PDF_DIR))
     files = [p for p in _failure_dir().glob(pattern) if not exclude or exclude not in p.name]
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
@@ -44,17 +46,17 @@ def latest(pattern: str, exclude: str = "") -> Path | None:
 def load_rows(
     main_csv: Path, docling_csv: Path | None, llm_csv: Path | None = None
 ) -> dict[str, dict]:
-    rows = {r["pmid"]: r for r in csv.DictReader(open(main_csv, encoding="utf-8-sig"))}
+    rows = {r["file"]: r for r in load_main_integrity_rows(main_csv, Path(PDF_DIR))}
     if docling_csv:
         for row in csv.DictReader(open(docling_csv, encoding="utf-8-sig")):
-            pmid = row["pmid"]
-            if pmid in rows and rows[pmid]["verdict"] in MERGED_VERDICTS:
-                rows[pmid] = row
+            name = row["file"]
+            if name in rows and rows[name]["verdict"] in MERGED_VERDICTS:
+                rows[name] = row
     if llm_csv:
         for row in csv.DictReader(open(llm_csv, encoding="utf-8-sig")):
-            pmid = row["pmid"]
-            if pmid in rows and rows[pmid]["verdict"] == "weak" and row.get("identity") == "MATCH":
-                rows[pmid] = {**rows[pmid], "verdict": "ok", "reason": "llm_match"}
+            name = f"{row['pmid']}.pdf"
+            if name in rows and rows[name]["verdict"] == "weak" and row.get("identity") == "MATCH":
+                rows[name] = {**rows[name], "verdict": "ok", "reason": "llm_match"}
     return rows
 
 

@@ -39,6 +39,7 @@ class TestStageSelection(unittest.TestCase):
 
         with patch.object(sys, "argv", ["incremental_update.py"] + argv), \
              patch.object(iu, "init_db"), \
+             patch.object(iu, "pending_xml_files", return_value=[]), \
              patch.object(iu, "run_incremental_download",
                           side_effect=rec(
                               "download",
@@ -67,6 +68,49 @@ class TestStageSelection(unittest.TestCase):
         self.assertTrue(calls.get("filter"))
         self.assertFalse(calls.get("validate"))
         self.assertFalse(calls.get("export"))
+
+    def test_downloaded_batch_is_recovered_after_parse_interruption(self):
+        from downloader.incremental_downloader import pending_xml_files
+        from parser.xml_parser import run_parse
+        from utils.db import init_db, get_conn
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "test.db"
+            init_db(db)
+            archived = root / "_archive_old"
+            archived.mkdir()
+            batch = archived / "batch_00001.xml"
+            batch.write_text('<PubmedArticleSet><PubmedArticle><MedlineCitation>'
+                             '<PMID>1</PMID><Article><ArticleTitle>Potato</ArticleTitle></Article>'
+                             '</MedlineCitation></PubmedArticle></PubmedArticleSet>', encoding="utf8")
+            (root / "pmid_list.json").write_text(json.dumps({"pmids": ["1"], "query": "potato"}), encoding="utf8")
+            pending = pending_xml_files(root, db)
+            self.assertEqual(pending, [batch])
+            run_parse(xml_dir=root, db_path=db, xml_files=pending)
+            with get_conn(db) as conn:
+                self.assertEqual(conn.execute("SELECT pmid FROM articles").fetchone()[0], "1")
+            self.assertEqual(pending_xml_files(root, db), [])
+
+    def test_query_narrowing_and_widening_refresh_duplicate_winner_in_same_run(self):
+        from downloader.incremental_downloader import _IncrementalDownloadResult
+        from utils.db import init_db, get_conn
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "test.db"
+            init_db(db)
+            with get_conn(db) as conn:
+                conn.executemany("INSERT INTO articles (pmid,title,abstract) VALUES (?,'same title','abstract')",
+                                 [("10",), ("20",)])
+            iu.run_incremental_hard_filter(db)
+            for removed, matched, winner in (({"10"}, {"20"}, "20"), (set(), {"10", "20"}, "10")):
+                result = _IncrementalDownloadResult([], removed, matched)
+                with patch.object(iu, "DB_PATH", db), patch.object(iu, "RAW_XML_DIR", root), \
+                        patch.object(iu, "run_incremental_download", return_value=result), \
+                        patch.object(sys, "argv", ["incremental_update.py", "--skip-parse", "--mark-removed"]):
+                    iu.main()
+                with get_conn(db) as conn:
+                    passed = {r[0] for r in conn.execute("SELECT pmid FROM filter_log WHERE stage='hard_filter_pass'")}
+                self.assertEqual(passed, {winner})
 
     def test_export_since_should_skip_all_three_default_steps(self):
         """仅导出：不应触发下载/解析/硬过滤"""

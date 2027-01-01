@@ -519,6 +519,25 @@ class TestDownloadElsevier(unittest.TestCase):
             ok, status = tdm.download_elsevier("10.1016/a.1", dest)
         self.assertEqual((ok, status), (True, "ok"))
         self.assertTrue(dest.exists())
+    def test_partial_write_never_publishes_or_overwrites_final_file(self):
+        dest = self.root / "1.xml"
+        original_write = Path.write_bytes
+        def fail_write(path, body):
+            original_write(path, body[:3000])
+            raise OSError("disk full")
+        body = b"<ce:section>" + b"x" * 6000 + b"</ce:section>"
+        with patch.object(tdm, "_request", return_value=self._resp(body=body)), \
+                patch.object(Path, "write_bytes", fail_write):
+            ok, status = tdm.download_elsevier("10.1016/a.1", dest)
+        self.assertFalse(ok)
+        self.assertIn("save_error", status)
+        self.assertFalse(dest.exists())
+        self.assertFalse(dest.with_name("1.xml.part").exists())
+        dest.write_bytes(b"existing full text")
+        with patch.object(tdm, "_request", return_value=self._resp(body=body)), \
+                patch.object(Path, "write_bytes", fail_write):
+            self.assertFalse(tdm.download_elsevier("10.1016/a.1", dest)[0])
+        self.assertEqual(dest.read_bytes(), b"existing full text")
 
     def test_coredata_only_means_no_entitlement(self):
         """有 key 无内容权限时 Elsevier 仍回 200，只有摘要没有正文"""

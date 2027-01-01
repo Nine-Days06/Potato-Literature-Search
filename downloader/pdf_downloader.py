@@ -28,13 +28,13 @@ from config.settings import (
 )
 from utils.db import get_conn
 from utils.logger import get_logger
+from downloader.fulltext_library import existing_fulltext_path, FULLTEXT_SUFFIXES
 
 logger = get_logger("pdf_downloader", log_dir=LOG_DIR)
 
 MIN_VALID_FILE_BYTES = 1024
 # PDF 规范要求以 %%EOF 收尾；尾部窗口需覆盖结束注释等附加字节。
 PDF_EOF_WINDOW = 2048
-FULLTEXT_SUFFIXES = (".pdf", ".txt", ".xml")
 
 OA_FETCH_MAX_WORKERS = 8
 DOWNLOAD_MAX_WORKERS = 8
@@ -59,11 +59,7 @@ def _output_dir(subdir: str) -> Path:
 
 def _existing_fulltext_path(pmid: str) -> Path | None:
     """相关全文库里该 PMID 已有的全文（PDF / 文本 / TDM XML），没有则 None。"""
-    for suffix in FULLTEXT_SUFFIXES:
-        path = PDF_DIR / f"{pmid}{suffix}"
-        if path.exists():
-            return path
-    return None
+    return existing_fulltext_path(pmid, Path(PDF_DIR))
 
 # ── API 调用与解析 ───────────────────────────────────────────
 
@@ -1153,11 +1149,11 @@ def run_pdf_retry(db_path: Path = DB_PATH):
 
     success_count = 0
     failed_items: list[dict] = []
-    remaining = list(pending)
+    remaining = {item["pmid"]: item for item in pending}
 
     with ThreadPoolExecutor(max_workers=DOWNLOAD_MAX_WORKERS) as executor:
         future_to_item: dict = {}
-        for item in pending:
+        for item in remaining.values():
             pmid = item["pmid"]
             pdf_path = PDF_DIR / f"{pmid}.pdf"
             future = executor.submit(download_oa_pdf, item.get("links") or {}, pdf_path)
@@ -1167,12 +1163,12 @@ def run_pdf_retry(db_path: Path = DB_PATH):
             item = future_to_item[future]
             if future.result():
                 success_count += 1
-                remaining.remove(item)
+                remaining.pop(item["pmid"], None)
             else:
                 failed_items.append(item)
 
             if success_count > 0 and success_count % RETRY_CHECKPOINT_INTERVAL == 0:
-                _save_pdf_checkpoint(remaining)
+                _save_pdf_checkpoint(list(remaining.values()))
 
     logger.info(f"重试完成：成功 {success_count} 篇，失败 {len(failed_items)} 篇。")
 

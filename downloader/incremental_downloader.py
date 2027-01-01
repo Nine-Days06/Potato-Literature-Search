@@ -16,17 +16,38 @@ from config.settings import (
     RAW_XML_DIR, PUBMED_QUERY, SEARCH_YEAR_MIN, SEARCH_YEAR_MAX, LOG_DIR
 )
 from downloader.pubmed_downloader import (
-    fetch_pmid_list, download_xml_batches
+    fetch_pmid_list, download_xml_batches, _read_batch_pmids
 )
+from utils.db import get_conn
 from utils.logger import get_logger
 
 logger = get_logger("incremental_downloader", log_dir=LOG_DIR)
 
 
+def pending_xml_files(xml_dir: Path, db_path: Path) -> list[Path]:
+    """从累计清单和数据库的差集找出已下载、尚未入库的批次。"""
+    downloaded, _ = _load_old_pmid_list(xml_dir / "pmid_list.json")
+    if not downloaded:
+        return []
+    with get_conn(db_path) as conn:
+        pending = downloaded - {r[0] for r in conn.execute("SELECT pmid FROM articles")}
+    files = []
+    if pending:
+        for path in sorted(xml_dir.rglob("batch_*.xml")):
+            found = _read_batch_pmids(path) or set()
+            if pending & found:
+                files.append(path)
+                pending -= found
+            if not pending:
+                break
+    return files
+
+
 class _IncrementalDownloadResult(list):
-    def __init__(self, files: list[Path], removed_pmids: set[str]):
+    def __init__(self, files: list[Path], removed_pmids: set[str], matched_pmids: set[str] | None = None):
         super().__init__(files)
         self.removed_pmids = set(removed_pmids)
+        self.matched_pmids = matched_pmids
 
 
 def _load_old_pmid_list(pmid_file: Path) -> tuple[set[str], Optional[str]]:
@@ -130,7 +151,7 @@ def run_incremental_download(
         # 保留历史累计 PMID，下一次仍能识别本次未同步的 removed 集合
         merged_pmids = sorted(old_pmids | new_pmids_set)
         _save_pmid_list(pmid_file, merged_pmids, query)
-        return _IncrementalDownloadResult([], removed_pmids)
+        return _IncrementalDownloadResult([], removed_pmids, new_pmids_set)
     
     # 5. 仅下载新增 PMID 的 XML（把 query 写进 pmid_list.json，保证来源可追溯）
     logger.info(f"开始下载 {len(added_pmids)} 篇新文献的 XML...")
@@ -151,7 +172,7 @@ def run_incremental_download(
         f"增量下载完成，新增 {len(xml_files)} 个批次文件，"
         f"失败待重试 {len(failed_pmids)} 篇"
     )
-    return _IncrementalDownloadResult(xml_files, removed_pmids)
+    return _IncrementalDownloadResult(xml_files, removed_pmids, new_pmids_set)
 
 
 def get_removed_pmids(

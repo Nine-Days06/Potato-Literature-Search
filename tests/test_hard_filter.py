@@ -67,7 +67,46 @@ class HardFilterTestBase(unittest.TestCase):
             return conn.execute("SELECT * FROM filter_log ORDER BY pmid").fetchall()
 
 
+class TestQueryRestoration(HardFilterTestBase):
+    def test_restores_match_rechecks_rules_and_keeps_human_verdict(self):
+        from cleaner.hard_filter import mark_removed_pmids, restore_matching_pmids
+        with get_conn(self.db_path) as conn:
+            _add_article(conn, "1", abstract=_good_abstract())
+            _add_article(conn, "2", abstract="")
+            _add_article(conn, "3", abstract=_good_abstract())
+            _mark_validated(conn, "1")
+            conn.execute("UPDATE llm_validation SET human_review = 'N' WHERE pmid = '1'")
+        mark_removed_pmids(self.db_path, {"1", "2", "3"})
+        self.assertEqual(restore_matching_pmids(self.db_path, {"1", "2"}), 2)
+        stages = {row["pmid"]: row["stage"] for row in self._log_rows()}
+        self.assertEqual(stages, {"1": "hard_filter_pass", "2": "needs_review", "3": "query_removed"})
+        with get_conn(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT human_review FROM llm_validation WHERE pmid='1'").fetchone()[0], "N")
+        self.assertEqual(restore_matching_pmids(self.db_path, {"1", "2"}), 0)
+
+
 class TestIncrementalDetection(HardFilterTestBase):
+    def test_smaller_new_pmid_replaces_old_duplicate_and_export_obeys_filter(self):
+        from cleaner.llm_validator import _query_filtered_export
+        with get_conn(self.db_path) as conn:
+            _add_article(conn, "20", title="Same title", abstract=_good_abstract())
+            _mark_validated(conn, "20")
+        run_incremental_hard_filter(self.db_path)
+        with get_conn(self.db_path) as conn:
+            _add_article(conn, "10", title="Same title", abstract=_good_abstract())
+        run_incremental_hard_filter(self.db_path)
+        with get_conn(self.db_path) as conn:
+            _mark_validated(conn, "10")
+        self.assertEqual(self._log_rows("20")[0]["stage"], "hard_filter")
+        self.assertEqual([row["pmid"] for row in _query_filtered_export(self.db_path)], ["10"])
+        with get_conn(self.db_path) as conn:
+            conn.execute("UPDATE llm_validation SET human_review = 'Y' WHERE pmid = '20'")
+        self.assertEqual({row["pmid"] for row in _query_filtered_export(self.db_path)}, {"10", "20"})
+        with get_conn(self.db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO filter_log (pmid,stage,reason) VALUES ('10','query_removed','test')")
+        run_incremental_hard_filter(self.db_path)
+        self.assertEqual(self._log_rows("20")[0]["stage"], "hard_filter_pass")
+
     """增量硬过滤的"新文献"检测：只处理真正未处理过的 PMID"""
 
     def test_backfills_legacy_validated_articles(self):

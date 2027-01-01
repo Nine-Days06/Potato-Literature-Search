@@ -496,6 +496,35 @@ class TestBatchResultCompleteness(unittest.TestCase):
         self.assertEqual(kept["status"], "completed_with_failures")
 
 
+class TestSyncCheckpoint(unittest.TestCase):
+    def test_resume_reloads_eligibility_and_includes_new_articles(self):
+        import cleaner.llm_validator as mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "test.db"
+            init_db(db)
+            with get_conn(db) as conn:
+                for pmid in ("1", "2", "3", "4", "5", "6"):
+                    conn.execute("INSERT INTO articles (pmid,title,abstract) VALUES (?,?,?)",
+                                 (pmid, "current title", "current abstract"))
+                for pmid, stage in (("1", "query_removed"), ("3", "hard_filter"), ("4", "needs_review")):
+                    conn.execute("INSERT INTO filter_log (pmid,stage) VALUES (?,?)", (pmid, stage))
+                conn.execute("INSERT INTO llm_validation (pmid,llm_verdict,human_review) VALUES ('5','NOT_RELEVANT','N')")
+            seen = []
+            def call(batch):
+                seen.extend(dict(row) for row in batch)
+                return ([dict(pmid=row["pmid"], verdict="RELEVANT", reason="test") for row in batch], [])
+            checkpoint = [dict(pmid=p, title="stale", abstract="stale") for p in ("1", "2", "3", "4", "5")]
+            with patch.object(mod, "DB_PATH", db), patch.object(mod, "OUTPUT_DIR", root), \
+                    patch.object(mod, "_load_checkpoint", return_value=(99, checkpoint)), \
+                    patch.object(mod, "_call_llm", side_effect=call), \
+                    patch.object(mod, "LLM_BATCH_SIZE", 1), \
+                    patch.object(mod, "LLM_MAX_ROUNDS", 0):
+                mod._run_sync_validation()
+            self.assertEqual({r["pmid"] for r in seen}, {"2", "6"})
+            self.assertTrue(all(r["title"] == "current title" for r in seen))
+
+
 class TestBuildLogRows(unittest.TestCase):
     """回归测试：SQL 查询不再返回 label 列，log_rows 必须为 5 元组（末位为 research_field）"""
 

@@ -6,6 +6,7 @@ PDF_DIR 是唯一的全文库，只保存复核通过的相关文献（按 PMID 
 """
 
 import logging
+import csv
 import json
 import re
 import shutil
@@ -19,6 +20,7 @@ from utils.logger import get_logger
 logger = get_logger("fulltext_library", log_dir=LOG_DIR)
 
 FULLTEXT_SUFFIXES = (".pdf", ".xml", ".txt")
+MIN_VALID_BYTES = 2048
 _PMID_FILE_RE = re.compile(r"^(\d+)\.(?:pdf|xml|txt)$", re.IGNORECASE)
 
 # ── 完整性体检阈值（2026-11-14 抽样标定） ──────────────────────
@@ -85,23 +87,48 @@ _COMMON_WORDS_SET = frozenset(word.strip() for word in _COMMON_WORDS)
 
 INTEGRITY_FIELDS = [
     "pmid", "file", "suffix", "size_kb", "pages", "chars",
-    "title_cov", "ngram_cov", "doi_in_pdf", "dup_group", "verdict", "reason", "suggested_action",
+    "title_cov", "ngram_cov", "doi_in_pdf", "dup_group", "verdict", "reason", "suggested_action", "source_dir",
 ]
 _JUDGE_FIELDS = (
     "pages", "chars", "title_cov", "ngram_cov", "doi_in_pdf",
     "verdict", "reason", "suggested_action",
 )
 
+
+def load_main_integrity_rows(path: Path, directory: Path | None = None) -> list[dict]:
+    """旧报告按 PMID 文件名识别，新报告同时校验体检目录。"""
+    directory = Path(directory or PDF_DIR).resolve()
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    for row in rows:
+        match = _PMID_FILE_RE.fullmatch(row.get("file", ""))
+        if (not match or match.group(1) != row.get("pmid")
+                or (row.get("source_dir") and Path(row["source_dir"]).resolve() != directory)):
+            raise ValueError(f"体检报告不属于主全文库: {path}")
+    return rows
+
+
+def latest_main_integrity_csv(report_dir: Path, directory: Path | None = None) -> Path | None:
+    for path in sorted(report_dir.glob("fulltext_integrity_[0-9]*.csv"),
+                       key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            load_main_integrity_rows(path, directory)
+        except ValueError:
+            continue
+        return path
+    return None
+
 # 只有这三类属于硬结论，--apply 才隔离；其余转人工。
 # mismatch 实测仍有预印本改题、非英语原文等对应情况，只报告不自动删。
 HARD_FAIL_VERDICTS = frozenset({"broken", "placeholder", "front_page"})
 
 
-def existing_fulltext_path(pmid: str) -> Path | None:
-    """相关全文库中该 PMID 的全文路径（按后缀顺序），没有则 None。"""
+def existing_fulltext_path(pmid: str, directory: Path | None = None) -> Path | None:
+    """按统一后缀顺序找体积超过 MIN_VALID_BYTES 的全文文件。"""
+    directory = Path(directory or PDF_DIR)
     for suffix in FULLTEXT_SUFFIXES:
-        path = Path(PDF_DIR) / f"{pmid}{suffix}"
-        if path.exists():
+        path = directory / f"{pmid}{suffix}"
+        if path.is_file() and path.stat().st_size > MIN_VALID_BYTES:
             return path
     return None
 

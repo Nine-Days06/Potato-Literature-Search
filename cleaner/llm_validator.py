@@ -455,45 +455,32 @@ def _run_sync_validation():
     跳过已有验证结果的 PMID，输出待人工复核的 CSV。
     """
     # ── 检查点恢复 ──
-    start_round, remaining_rows = _load_checkpoint()
-    if remaining_rows:
-        with get_conn(DB_PATH) as conn:
-            done = set(row["pmid"] for row in
-                        conn.execute("SELECT pmid FROM llm_validation").fetchall())
-        remaining_rows = [r for r in remaining_rows if r["pmid"] not in done]
-        logger.info(f"从检查点恢复: 第 {start_round} 轮, "
-                    f"待验证 {len(remaining_rows)} 篇")
-        if not remaining_rows:
-            _clear_checkpoint()
-            logger.info("检查点中的文献均已验证，无需继续")
-            csv_path = _export_review_csv()
-            if csv_path:
-                logger.info(f"待复核清单: {csv_path}")
-            return
-    else:
-        with get_conn(DB_PATH) as conn:
-            rows = conn.execute("""
-                SELECT a.pmid, a.title, a.abstract
-                FROM articles a
-                WHERE a.abstract IS NOT NULL AND a.abstract != ''
-                  AND a.pmid NOT IN (SELECT pmid FROM llm_validation)
-                  AND a.pmid NOT IN (
-                      SELECT pmid FROM filter_log
-                      WHERE stage IN ('hard_filter', 'needs_review', 'query_removed')
-                  )
-            """).fetchall()
+    start_round, checkpoint_rows = _load_checkpoint()
+    with get_conn(DB_PATH) as conn:
+        rows = conn.execute("""
+            SELECT a.pmid, a.title, a.abstract
+            FROM articles a
+            WHERE TRIM(COALESCE(a.abstract, '')) != ''
+              AND a.pmid NOT IN (SELECT pmid FROM llm_validation)
+              AND a.pmid NOT IN (
+                  SELECT pmid FROM filter_log
+                  WHERE stage IN ('hard_filter', 'needs_review', 'query_removed')
+              )
+        """).fetchall()
+    if not rows:
+        _clear_checkpoint()
+        logger.info("没有待验证的文献")
+        csv_path = _export_review_csv()
+        if csv_path:
+            logger.info(f"待复核清单: {csv_path}")
+        return
 
-        if not rows:
-            logger.info("没有待验证的文献（所有已评分文献均已验证）")
-            csv_path = _export_review_csv()
-            if csv_path:
-                logger.info(f"待复核清单: {csv_path}")
-            return
-
+    checkpoint_pmids = {r["pmid"] for r in checkpoint_rows}
+    remaining_rows = sorted(rows, key=lambda row: row["pmid"] not in checkpoint_pmids)
+    if any(row["pmid"] not in checkpoint_pmids for row in rows):
         start_round = 1
-        remaining_rows = rows
-        logger.info(f"待验证文献: {len(rows)} 篇, "
-                    f"{LLM_MAX_ROUNDS + 1} 轮重试机制")
+    start_round = max(1, min(start_round or 1, LLM_MAX_ROUNDS + 1))
+    logger.info(f"待验证文献: {len(rows)} 篇，从第 {start_round} 轮开始")
 
     # ── 多轮重试循环 ──
     all_validated = []
@@ -513,13 +500,12 @@ def _run_sync_validation():
 
         with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as executor:
             future_to_batch = {
-                executor.submit(_call_llm, batch): batch
-                for batch in batches
+                executor.submit(_call_llm, batch): (batch_num, batch)
+                for batch_num, batch in enumerate(batches, 1)
             }
             completed = 0
             for future in as_completed(future_to_batch):
-                batch = future_to_batch[future]
-                batch_num = batches.index(batch) + 1
+                batch_num, batch = future_to_batch[future]
                 try:
                     results, failed_pmids = future.result()
                 except Exception as e:
@@ -1343,7 +1329,9 @@ def import_human_review(csv_path: str | None = None):
 # 若去掉括号 SQL 会解析成 "A OR (B AND C)"，人工通过的行每次增量都会被重复导出。
 _REVIEW_PASS_PREDICATE = (
     "((v.human_review = 'Y'\n"
-    "                OR (v.human_review IS NULL AND v.llm_verdict = 'RELEVANT'))\n"
+    "                OR (v.human_review IS NULL AND v.llm_verdict = 'RELEVANT'\n"
+    "                    AND NOT EXISTS (SELECT 1 FROM filter_log hf\n"
+    "                        WHERE hf.pmid = v.pmid AND hf.stage IN ('hard_filter', 'needs_review'))))\n"
     "               AND NOT EXISTS (\n"
     "                   SELECT 1 FROM filter_log qr\n"
     "                   WHERE qr.pmid = v.pmid AND qr.stage = 'query_removed'))"

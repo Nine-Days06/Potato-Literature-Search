@@ -33,9 +33,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from downloader.incremental_downloader import run_incremental_download, get_removed_pmids
+from downloader.incremental_downloader import run_incremental_download, get_removed_pmids, pending_xml_files
 from parser.xml_parser import run_parse
-from cleaner.hard_filter import run_incremental_hard_filter, mark_removed_pmids
+from cleaner.hard_filter import run_incremental_hard_filter, mark_removed_pmids, restore_matching_pmids
 from cleaner.llm_validator import (
     run_validation,
     export_incremental_raw_csv,
@@ -189,9 +189,29 @@ def main():
         run_parse(
             xml_dir=RAW_XML_DIR,
             db_path=DB_PATH,
-            xml_files=None if args.skip_download else new_xml_files,
+            xml_files=(None if args.skip_download else sorted(
+                set(new_xml_files) | set(pending_xml_files(RAW_XML_DIR, DB_PATH))
+            )),
         )
         logger.info("解析完成")
+
+    # 同步检索范围后再过滤，避免已移除的旧记录继续占据重复组的保留名额。
+    if args.mark_removed:
+        removed = getattr(new_xml_files, "removed_pmids", None)
+        if removed is None:
+            removed = get_removed_pmids(
+                new_query=args.query,
+                new_year_min=args.year_min,
+                new_year_max=args.year_max
+            )
+        if removed:
+            mark_removed_pmids(DB_PATH, removed)
+            logger.info(f"已标记 {len(removed)} 篇旧 PMID 为 query_removed")
+
+    matched = getattr(new_xml_files, "matched_pmids", None)
+    if matched is not None:
+        restored = restore_matching_pmids(DB_PATH, matched)
+        logger.info(f"恢复重新命中的 PMID {restored} 篇")
 
     # 3. 增量硬过滤（默认步骤 3）
     if args.skip_filter:
@@ -203,21 +223,6 @@ def main():
         run_incremental_hard_filter(DB_PATH)
         logger.info("硬过滤完成")
 
-    # 4. 可选：标记被查询词排除的旧 PMID
-    if args.mark_removed:
-        logger.info("检测因查询词变化不再匹配的旧 PMID...")
-        removed = getattr(new_xml_files, "removed_pmids", None)
-        if removed is None:
-            removed = get_removed_pmids(
-                new_query=args.query,
-                new_year_min=args.year_min,
-                new_year_max=args.year_max
-            )
-        if removed:
-            mark_removed_pmids(DB_PATH, removed)
-            logger.info(f"已标记 {len(removed)} 篇旧 PMID 为 query_removed")
-        else:
-            logger.info("无需标记移除的 PMID")
 
     # 5. LLM 验证（--validate 显式启用，对齐 main.py --step validate）
     if args.validate:

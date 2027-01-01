@@ -112,14 +112,15 @@ def write_csv(rows: list[dict], prefix: str = "fulltext_integrity") -> Path:
     return csv_path
 
 
-def quarantine(rows: list[dict]) -> int:
-    dest = Path(PDF_DIR) / "_quarantine"
+def quarantine(rows: list[dict], directory: Path | None = None) -> int:
+    directory = Path(PDF_DIR) if directory is None else Path(directory)
+    dest = directory / "_quarantine"
     dest.mkdir(parents=True, exist_ok=True)
     moved = 0
     for row in rows:
         if row["verdict"] not in HARD_FAIL_VERDICTS:
             continue
-        src = Path(PDF_DIR) / row["file"]
+        src = directory / row["file"]
         if src.exists():
             record("quarantine", row["pmid"], src, verdict=row["verdict"],
                    reason=row["reason"], source="check_integrity")
@@ -174,13 +175,17 @@ def main() -> int:
                 from scripts.recheck_with_docling import recheck
 
                 logger.info(f"{len(retry)} 篇 unparsed/no_text 交 Docling 重抽")
-                fixed = {row["pmid"]: row for row in recheck(retry, source_dir=directory)}
-                rows = [fixed.get(row["pmid"], row) for row in rows]
+                fixed = {row["file"]: row for row in recheck(retry, source_dir=directory, records=records)}
+                rows = [fixed.get(row["file"], row) for row in rows]
             except Exception as exc:
                 logger.warning(f"Docling 重判失败，保留原判定：{exc}")
 
     # 抽样/按 PMID 的局部分析单独命名，避免被 `_latest("fulltext_integrity_*")` 当成全库基线。
     prefix = "partial_fulltext_integrity" if (args.pmids or args.limit) else "fulltext_integrity"
+    if not numeric_only:
+        prefix = "partial_external_fulltext_integrity" if (args.pmids or args.limit) else "external_fulltext_integrity"
+    for row in rows:
+        row["source_dir"] = str(directory.resolve())
     csv_path = write_csv(rows, prefix=prefix)
     counts = Counter(row["verdict"] for row in rows)
     logger.info(f"体检完成 {len(rows)} 篇，耗时 {time.time() - start:.0f}s：")
@@ -189,8 +194,8 @@ def main() -> int:
     logger.info(f"结果: {csv_path}")
 
     if args.apply:
-        moved = quarantine(rows)
-        logger.info(f"已隔离 {moved} 篇到 {Path(PDF_DIR) / '_quarantine'}")
+        moved = quarantine(rows, directory)
+        logger.info(f"已隔离 {moved} 篇到 {directory / '_quarantine'}")
     return 0
 
 

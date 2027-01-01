@@ -25,6 +25,27 @@ def _write_manifest(path: Path, rows: list[dict]) -> None:
 
 
 class TestBuildDeliveryPackage(unittest.TestCase):
+    def test_copy_failure_preserves_previous_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            handoff = root / "handoff"
+            dest = handoff / "delivery"
+            dest.mkdir(parents=True)
+            (dest / "keep.txt").write_text("previous package", encoding="utf8")
+            pdfs = root / "pdfs"
+            pdfs.mkdir()
+            (pdfs / "1.pdf").write_bytes(b"replacement")
+            _write_manifest(handoff / "recipient_cleanup.csv", [
+                dict(pmid="1", action="replace", filename="1.pdf"),
+            ])
+            with patch.object(bdp, "HANDOFF", handoff), patch.object(bdp, "DEST", dest), \
+                    patch.object(bdp, "PENDING", handoff / "pending.csv"), \
+                    patch.object(bdp, "PDF_DIR", pdfs), \
+                    patch.object(bdp.shutil, "copy2", side_effect=OSError("disk full")):
+                self.assertEqual(bdp.main(), 1)
+            self.assertEqual((dest / "keep.txt").read_text(encoding="utf8"), "previous package")
+            self.assertEqual(list(handoff.glob(".delivery_staging_*")), [])
+
     def test_build_uses_staging_and_counts_all_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -94,6 +115,9 @@ class TestApplyCleanup(unittest.TestCase):
             root.mkdir()
             root.joinpath("1.pdf").write_bytes(b"old pdf")
             root.joinpath("2.pdf").write_bytes(b"delete me")
+            root.joinpath("2.xml").write_bytes(b"delete xml")
+            root.joinpath("2.txt").write_bytes(b"delete text")
+            root.joinpath("20.pdf").write_bytes(b"keep neighbour")
             backup = root / "_replaced_backup"
             backup.mkdir()
             (backup / "1.pdf").write_bytes(b"first backup")
@@ -115,6 +139,12 @@ class TestApplyCleanup(unittest.TestCase):
             self.assertEqual((backup / "1.pdf").read_bytes(), b"first backup")
             self.assertFalse((root / "2.pdf").exists())
             self.assertTrue((root / "_deleted" / "2.pdf").exists())
+            for suffix in (".xml", ".txt"):
+                self.assertFalse((root / f"2{suffix}").exists())
+                self.assertTrue((root / "_deleted" / f"2{suffix}").exists())
+            self.assertTrue((root / "20.pdf").exists())
+            result = self._run(package, root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_tampered_replacement_fails_before_any_change(self):
         with tempfile.TemporaryDirectory() as tmp:

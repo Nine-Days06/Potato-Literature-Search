@@ -37,7 +37,7 @@ class TestImportMissingFulltext(unittest.TestCase):
         (self.source / "10.1016_a(b).pdf").write_bytes(valid)
         (self.source / "10.1002_c.pdf").write_bytes(valid)
         (self.source / "10.1002_d.pdf").write_bytes(b"<html>login</html>" + b"A" * 20000)
-        (self.pdfs / "4.txt").write_text("already here", encoding="utf-8")
+        (self.pdfs / "4.txt").write_text("already here" * 500, encoding="utf-8")
         (self.source / "10.1002_unrelated.pdf").write_bytes(valid)
 
         self.addCleanup(patch.stopall)
@@ -62,7 +62,7 @@ class TestImportMissingFulltext(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.pdfs.iterdir()),
                          ["1.pdf", "2.pdf", "4.txt"])
         self.assertEqual((self.pdfs / "1.pdf").read_bytes()[:4], b"%PDF")
-        self.assertEqual((self.pdfs / "4.txt").read_text(encoding="utf-8"), "already here")
+        self.assertEqual((self.pdfs / "4.txt").read_text(encoding="utf-8"), "already here" * 500)
         self.assertTrue((self.source / "10.1016_a(b).pdf").exists())
 
     def test_stem_matches_target_naming(self):

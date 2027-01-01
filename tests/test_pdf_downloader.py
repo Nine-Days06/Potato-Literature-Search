@@ -919,6 +919,18 @@ class TestLoadFailedItemsFromCsv(unittest.TestCase):
 
 
 class TestRunPdfRetry(unittest.TestCase):
+    def test_duplicate_checkpoint_entries_submit_one_download_per_pmid(self):
+        from downloader import pdf_downloader as mod
+        item = dict(pmid="111", pmc_id="PMC1", links={"pdf": "https://a/1.pdf"})
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(mod, "PDF_DIR", Path(td)), \
+                    patch.object(mod, "_load_pdf_checkpoint", return_value=[item.copy(), item.copy()]), \
+                    patch.object(mod, "download_oa_pdf", return_value=True) as download, \
+                    patch.object(mod, "_clear_pdf_checkpoint") as clear:
+                mod.run_pdf_retry()
+            download.assert_called_once()
+            clear.assert_called_once()
+
     def setUp(self):
         pmids = {"111", "222", "333", "444"} | {str(i) for i in range(1, 16)}
         self._relevant = patch(
@@ -944,7 +956,7 @@ class TestRunPdfRetry(unittest.TestCase):
         mock_fetch.return_value = ({}, ["PMC1"])
         with tempfile.TemporaryDirectory() as td:
             pdf_dir = Path(td)
-            (pdf_dir / "222.pdf").write_bytes(b"%PDF-1.4\n" + b"A" * 2000 + b"\n%%EOF")
+            (pdf_dir / "222.pdf").write_bytes(b"%PDF-1.4\n" + b"A" * 3000 + b"\n%%EOF")
             mock_checkpoint.return_value = [
                 {"pmid": "111", "pmc_id": "PMC1", "links": {}},
                 {"pmid": "222", "pmc_id": "PMC2", "links": {"pdf": "https://a/2.pdf"}},
@@ -1087,7 +1099,7 @@ class TestNetworkFailedRespectsExistingFiles(unittest.TestCase):
             td_path = Path(td)
             db = self._make_db(td_path, [("1111", "PMC7001"), ("2222", "PMC7002")])
             # PMC7001 对应的 1111.pdf 已下载好
-            (td_path / "1111.pdf").write_bytes(b"%PDF-1.4 already here")
+            (td_path / "1111.pdf").write_bytes(b"%PDF-1.4 already here" * 200)
 
             with patch("downloader.pdf_downloader.PDF_DIR", td_path):
                 with patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
@@ -1117,7 +1129,7 @@ class TestNetworkFailedRespectsExistingFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             db = self._make_db(td_path, [("3333", "PMC7003")])
-            (td_path / "3333.txt").write_text("already extracted full text", encoding="utf-8")
+            (td_path / "3333.txt").write_text("already extracted full text" * 200, encoding="utf-8")
 
             with patch("downloader.pdf_downloader.PDF_DIR", td_path):
                 with patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
@@ -1143,7 +1155,7 @@ class TestNetworkFailedRespectsExistingFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             db = self._make_db(td_path, [("4444", "PMC7001")])
-            (td_path / "4444.pdf").write_bytes(b"%PDF-1.4 here")
+            (td_path / "4444.pdf").write_bytes(b"%PDF-1.4 here" * 200)
 
             with patch("downloader.pdf_downloader.PDF_DIR", td_path):
                 with patch("downloader.pdf_downloader.OUTPUT_DIR", td_path):
